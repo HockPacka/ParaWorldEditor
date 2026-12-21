@@ -1,7 +1,5 @@
 # .m3 und .i3 lesen
 
-**Branch-Dokumentation / Abnahme:** [Render-Parity-Status](RENDER_PARITY_STATUS.md) · [Render-/GPU-QA-Checkliste](RENDER_PARITY_QA_CHECKLIST.md)
-
 Native Rust-Reader in `crates/wildstar_formats` (keine DLL, kein JSON). Formatbeschreibung: `docs/m3_format_spec.md`, `docs/i3_dgn_format.md`.
 
 | Modul | Format | Inhalt |

@@ -1,6 +1,6 @@
 # ParaWorld Icons – Menu/Toolbar integration
 
-Alle neun Icon-Gruppen sind gemäß [ICON_DESIGN_APPROVAL.md](ICON_DESIGN_APPROVAL.md) freigegeben.
+Alle neun Icon-Gruppen sind freigegeben.
 
 ## Umsetzung
 

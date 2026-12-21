@@ -1,25 +1,296 @@
+<div align="center">
+
+<img src="ParaWorldEditor.png" alt="ParaWorld Editor" width="128">
+
 # ParaWorld Editor
 
-A world editor for WildStar: sculpt terrain, paint texture layers, place objects, creatures and clutter,
-and play the result on your own private server (NexusForever, Bezgelor support is experimental).
-Saving hands the map to the game copy and to the server automatically.
+**A world editor for WildStar: sculpt terrain, paint textures, place props and creatures, edit zones, and play the result.**
+Built in Rust with Bevy. It reads and writes the real game files, so your work is an ordinary set of files you can keep, share and move on.
 
-**Not affiliated with NCSOFT or Carbine. No game data is included: you need your own WildStar client.**
-See [NOTICE.md](NOTICE.md).
+![Rust](https://img.shields.io/badge/Rust-2024_edition-orange)
+![Platform](https://img.shields.io/badge/platform-Windows-blue)
+![Status](https://img.shields.io/badge/status-early_work_in_progress-yellow)
+![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)
 
-## Use
+</div>
 
-1. Install Python 3.8 or newer and run once: `python -m pip install numpy`.
-2. Build the editor (Rust, see [docs/editor/EDITOR.md](docs/editor/EDITOR.md)) or take a release zip.
-3. Start it. The settings open and show what is missing: your WildStar folder, a game copy
-   (the editor makes it, about 16 GB), your private server folder.
-4. Edit terrain. Press Save; restart the world server when the editor says so; press Play.
+> **Not affiliated with NCSOFT or Carbine. No game data is included: you need your own WildStar client.** See [NOTICE.md](NOTICE.md).
+>
+> **Heads up:** the editor is young. Much of it was written with the help of AI and checked against real game files and
+> automated tests, not by a large group of users. Back up your game folder and your maps before you edit them.
 
-`tools/package_editor.py` makes the folder you can hand to other people (editor and its tools).
-Bezgelor: [docs/bezgelor_einrichten.md](docs/bezgelor_einrichten.md) (German).
+## Contents
 
-## Contributing
+1. [What it is](#what-it-is)
+2. [What it supports](#what-it-supports)
+3. [Requirements](#requirements)
+4. [Quick start](#quick-start)
+5. [First start and setup](#first-start-and-setup)
+6. [Daily workflow: edit, save, play](#daily-workflow-edit-save-play)
+7. [Servers: NexusForever and Bezgelor](#servers-nexusforever-and-bezgelor)
+8. [Keyboard and mouse](#keyboard-and-mouse)
+9. [How your files are protected](#how-your-files-are-protected)
+10. [Command line, environment variables, screenshots](#command-line-environment-variables-screenshots)
+11. [Project layout](#project-layout)
+12. [Known limits](#known-limits)
+13. [Troubleshooting](#troubleshooting)
+14. [Documentation index](#documentation-index)
+15. [Contributing, including with an AI assistant](#contributing-including-with-an-ai-assistant)
+16. [License and acknowledgements](#license-and-acknowledgements)
 
-License: see [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT). Copyleft: free to use, also commercially;
-changed versions you distribute must stay open under the same license. Contributions are welcome,
-see [CONTRIBUTING.md](CONTRIBUTING.md).
+## What it is
+
+ParaWorld Editor is a map editor for the MMORPG **WildStar**. The game's file formats (`.area` terrain tiles, `.m3` models,
+`.i3` structures, `.dgn` dungeon kits, sky files, `.tex` textures, `.tbl` tables and the `.index` / `.archive` packs) were reverse
+engineered, and the editor loads them directly. There is no conversion step and no helper database.
+
+The goals:
+
+* **A vertical slice you can play.** Edit a map, press *Play*, and walk through your change in the real client.
+* **Everything stays in files.** Nothing is locked inside the editor. Maps are normal game files.
+* **The tools a modern terrain editor has**, in one program: sculpting, painting, props, water, creatures, zones and sky.
+
+The editor is for WildStar today. Its readers live in a separate crate (`crates/wildstar_formats`) that does not depend on the
+engine, so they can be used by other tools too.
+
+## What it supports
+
+### Game formats
+
+| Format | What it is | Read | Write |
+|---|---|:---:|:---:|
+| `.index` / `.archive` | The client's packed archives | yes | no (the original is never written) |
+| `.area` | Terrain tile: heights, texture layers, colours, clutter, props, water, zones | yes (plain and compressed) | yes, byte-identical for untouched parts |
+| `.tbl` | Game tables (`WorldLayer`, `World`, `WorldZone`, `WorldClutter` and more) | yes | yes, single rows |
+| `.m3` | Models: meshes, materials, skinning, animation | yes | no |
+| `.i3` / `.dgn` | Structures and dungeon kits with their dressing | yes | no |
+| `.tex` | Textures (including WildStar's own JPEG variants) | yes | no |
+| `.sky` | Sky, fog, ambient light, clouds, sky models | yes | no |
+
+The format descriptions we worked out are in [docs/](docs/): [area](docs/area_format.md), [i3 and dgn](docs/i3_dgn_format.md),
+[m3](docs/m3_format_spec.md) with its [materials](docs/m3_materials.md), [animation](docs/m3_animation_format.md),
+[emitters](docs/m3_emitters.md), [metadata](docs/m3_metadata.md) and [rare blocks](docs/m3_rare_blocks.md), and [sky](docs/sky_format.md).
+
+### Editing
+
+**Terrain sculpting**
+* Raise, smooth, flatten, plane, noise, clone, stamp, terrace, erode, rain, sharpen, pinch, smudge
+* Path, ramp and river tools; holes; protection masks (by slope, height or texture)
+* Combine modes (add, raise only, carve only, soft merge), slope limit and minimum / maximum height limits
+* Falloff curves, custom brush tips, symmetry, stroke spacing, brush presets
+* Selections, chunk copy and paste, height layers
+* Brushes work across tile borders; new empty tiles can be made (`docs/editor/README_NEW_AREA.md`)
+
+**Painting**
+* Texture painting with the real `WorldLayer` table, per-texture sizes, auto texture by height and slope
+* Replace one texture with another, fill cells with a texture, mark cells that already hold four textures
+* Colour painting with burn, dodge, overlay, saturate and more. `Ctrl` takes colour away again, `Shift` smooths
+* Favourite texture and colour palettes in sets, with `Alt + 1..9` keys
+* Clutter (grass, small plants, stones) painted per texture or by hand; the editor warns when the four presets of a texture differ
+
+**Objects and world**
+* A model library with previews and your own collections
+* Place, move, rotate and scale props with a gizmo; multi select; duplicate; snap to the ground
+* Water bodies, creature spawns and zone music
+* Zones and sub-zones: paint their borders on the terrain, assign sky and sound kit, edit places (`WorldLocation2`), regions and the minimap
+* Zone contents (quests, events, lore and more) are listed and shown in the world
+
+**Workflow**
+* One undo history for all tools (`Ctrl+Z` / `Ctrl+Y`) and autosave of tiles
+* Pen pressure for size and strength, where the tablet reports it
+* **Play** packs your changes, updates your private server and starts the client; **Teleport** moves a running game to the spot you look at
+
+### What you see
+
+The editor draws the world close to how the client does it: the blended terrain layers with the game's normal maps, colour maps and
+clutter fields, skinned and animated models, water, a sky dome with clouds, sky models and fog, ambient light from the sky's
+spherical harmonics, and bloom. It is a faithful approximation, not a copy of the engine: see [Known limits](#known-limits).
+
+## Requirements
+
+| | |
+|---|---|
+| **System** | Windows 10 or 11, 64 bit (the only supported platform) |
+| **Graphics** | A GPU with Vulkan or DirectX 12 and current drivers |
+| **Memory and disk** | 8 GB of RAM recommended. The game copy the editor makes needs about 16 GB of disk space |
+| **Game files** | Your own WildStar client (build 16042). No game data is part of this project |
+| **To build** | Rust stable, 1.95 or newer (tested with 1.99) through [rustup](https://rustup.rs), and the Visual Studio Build Tools with "Desktop development with C++" |
+| **For Save, Play and the server tools** | Python 3.8 or newer and `python -m pip install numpy` |
+| **For Play (optional)** | A private server: [NexusForever](https://github.com/NexusForever/NexusForever) (.NET 10) or [Bezgelor](https://github.com/jrimmer/bezgelor) (Erlang, Elixir, PostgreSQL) |
+
+The editor opens and edits tiles without a server. Server and client are only needed to play your map.
+
+## Quick start
+
+```powershell
+git clone https://github.com/HockPacka/ParaWorldEdior.git
+cd ParaWorldEdior
+cargo run --release
+```
+
+The first build takes several minutes because Bevy is large; later builds are quick. Use `--release` for real work. To open one tile
+straight away:
+
+```powershell
+cargo run --release -- --area "C:\path\to\Map\Name\Name.3747.area"
+```
+
+Other useful commands: `cargo build --release` (the exe is `target\release\ParaWorldEditor.exe`), `cargo test` (about 180 tests,
+no game files needed), `cargo check` (fast error check). Every step, including the helper tools, is in
+[docs/TOOLS_AND_BUILD.md](docs/TOOLS_AND_BUILD.md).
+
+To hand the editor to people who do not build it, run `python tools/package_editor.py` after a release build; it writes a folder
+with the exe, the tools and a first-start note.
+
+## First start and setup
+
+On the first start the settings open by themselves with a checklist of what is still missing:
+
+1. **Your WildStar folder.** The editor finds `ClientData` (and `ClientDataEN`) by itself. This folder is only read.
+2. **A game copy.** The editor makes a copy of the client (about 16 GB, once; `python tools/ws_mods.py setup` does the same). Everything
+   you save goes into this copy, never into your original client. By default it is called `WildStarDebug`.
+3. **Your private server folder:** NexusForever or Bezgelor (only needed for Play).
+
+The choices are remembered in small `paraworld_*.txt` and `paraworld_server.json` files next to the tools. They hold your paths and
+are ignored by git.
+
+## Daily workflow: edit, save, play
+
+1. Open a tile or a map and edit with the tools. Keys `1` to `6` switch between Terrain, Paint, Water, Objects, NPCs and Zone.
+2. **Save** (`Ctrl+S`). The editor writes loose files into the game copy and runs `tools/server_sync.py`: new maps become worlds
+   (a row in `World.tbl`), the terrain goes to the server's map file, changed tables go to the server, and the loose files are packed into
+   the client archive. A line in the status bar tells you if the world server has to be restarted.
+3. **Restart server** (Server menu) if it said so (the server reads tables and terrain once at start).
+4. **Play** starts the servers and the client; inside a running game, **Teleport** types the teleport command for the spot you are looking at.
+5. Compare the game with the editor, fix, repeat.
+
+Packing into the archive is not possible while the game runs (the archive is open); the loose files are picked up at the next Play.
+
+## Servers: NexusForever and Bezgelor
+
+Both are separate open source projects you install yourself; they are not part of this repository.
+
+| | NexusForever | Bezgelor |
+|---|---|---|
+| Status in the editor | Used every day; the main tested path | Adapter written and tested against a scratch folder, not yet against a long-running server |
+| What the sync does | Writes terrain into the server's `.nfmap`, hands over changed tables | Writes `.bzt` / `.bzz` terrain for your own maps only and extracts changed tables with Bezgelor's own extractor |
+| Restart | Only the world server | The whole Erlang VM (auth, realm and world) |
+
+The editor never changes server code and never overwrites a retail map on the server. Setup help for Bezgelor (in German):
+[docs/bezgelor_einrichten.md](docs/bezgelor_einrichten.md). To check that client files and server agree, run `python tools/check_sync.py`.
+
+## Keyboard and mouse
+
+| Key | What it does |
+|---|---|
+| `1` to `6` | Terrain, Paint, Water, Objects, NPCs, Zone |
+| `F1` to `F5` | Terrain tool groups (press again for the next brush) |
+| `+` / `-`, `Alt` + right drag | Brush size |
+| `Shift` + wheel | Brush hardness (rotates a selected object in the Objects tab) |
+| `Alt` + click | Pipette (picks a texture or colour) |
+| `Alt` + `1`..`9` | Pick a palette entry |
+| `Ctrl` / `Shift` while colour painting | Take the colour away / smooth |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+S` | Save |
+| `W A S D`, `Q E`, right / middle drag | Move and turn the camera |
+| `M` | Map |
+
+The complete list is in **Help > Keyboard Shortcuts**.
+
+## How your files are protected
+
+* The original client is **only read**: never written, moved or converted.
+* Changes are written as **loose files** in the game copy, and the packer adds them to the copy's archive. `python tools/ws_mods.py restore`
+  gives the copy its original content back.
+* Tile saves are written with `create_new` and `sync_all`, the result is parsed again, and untouched cells and chunks stay byte-identical.
+* Tools that replace a server file keep an `.original` copy of it.
+* Still: back up your maps and your server tables before you try something new.
+
+## Command line, environment variables, screenshots
+
+```text
+ParaWorldEditor [--area <file.area>]
+```
+
+Screenshot mode renders one picture and exits, which is how many visual changes were checked:
+
+```powershell
+$env:PARAWORLD_SHOT = 'out.png'
+$env:PARAWORLD_SHOT_AFTER = '60'                  # seconds after the tile loaded; clutter and models need 60 or more
+$env:PARAWORLD_SHOT_FOCUS = '1000,40,2000'        # where to look (x,y,z)
+$env:PARAWORLD_SHOT_ORBIT = '30,0.8,0.5'          # distance, yaw, pitch
+.\target\release\ParaWorldEditor.exe --area "C:\path\to\Name.3747.area"
+```
+
+`FOCUS` and `ORBIT` are both required. Further switches: `PARAWORLD_CLUTTER_LOG=1`, `PARAWORLD_CLUTTER_NOGROUND=1`, `PARAWORLD_NO_RAMPS=1`,
+`PARAWORLD_AIDS=slope,data,grid`, `PARAWORLD_GAME` (game folder) and `PARAWORLD_SERVER` (server folder). List them all with
+`grep -rho "PARAWORLD_[A-Z_0-9]*" src | sort -u`.
+
+## Project layout
+
+```text
+src/                       the editor (Bevy and egui): UI, tools, rendering, shaders (.wesl)
+crates/wildstar_formats/   readers and writers for the game formats; no Bevy; examples and small command line tools
+assets/                    icons and shaders
+tools/                     Python and PowerShell helpers: server sync, game copy, tables, packaging
+docs/                      format descriptions, build and tool guide, Bezgelor setup, feature notes (docs/editor)
+```
+
+## Known limits
+
+* **Windows only.** The helper tools and Play use Windows programs.
+* **Rendering is close, not identical.** Known open points: the exact tint of clutter against the game, a few sky fields, tile seams on
+  some maps, and the world map picture. Details are in [AGENTS.md](AGENTS.md).
+* **Models are read only.** The editor places existing models; it does not edit or export them.
+* **Bezgelor is not yet tested against a long-running server.**
+* Some zone and creature content depends on what your server implements; the editor only writes the game data.
+* The user interface is in English. Some older notes in `docs/editor/` are in German.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| `cargo build` fails to write the exe | The editor is still running and locks its exe. Close it, or build into another folder: `$env:CARGO_TARGET_DIR='target/dev2'; cargo build` |
+| The build is extremely slow or the editor crawls | Use `--release`. A debug build of Bevy and the file readers is very slow |
+| "archive is in use" when saving | The game is running. Close it and save again, or let the next Play pack the files |
+| The game shows the old map | Packing failed or the world server was not restarted. Run `python tools/check_sync.py` |
+| No screenshot is produced | Set `PARAWORLD_SHOT_FOCUS` and `PARAWORLD_SHOT_ORBIT` as well, and give clutter 60 seconds or more |
+| Clutter looks different from the game | Make the four clutter presets of the texture equal (the Clutter panel offers a button for it) |
+| A tool prints "missing numpy" | `python -m pip install numpy` |
+
+## Documentation index
+
+* [docs/TOOLS_AND_BUILD.md](docs/TOOLS_AND_BUILD.md): install, build, run, test, every helper tool, the usual loop, pitfalls
+* [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md): guide for AI assistants (rules, code map, data flow, open problems)
+* [docs/](docs/): the file format descriptions listed above, and [docs/bezgelor_einrichten.md](docs/bezgelor_einrichten.md)
+* [docs/editor/](docs/editor/): notes per feature (terrain sculpting, texture paint, zones, clutter, models, render options, new area, fast builds)
+* [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [NOTICE.md](NOTICE.md), [COPYRIGHT](COPYRIGHT), [LICENSE](LICENSE)
+
+## Contributing, including with an AI assistant
+
+Contributions are welcome. Fork, make your change on a branch, run `cargo test`, and open a pull request; details in
+[CONTRIBUTING.md](CONTRIBUTING.md). Found a bug or have an idea? Open an [issue](https://github.com/HockPacka/ParaWorldEdior/issues).
+For security problems see [SECURITY.md](SECURITY.md).
+
+If you improve the editor with an AI assistant, point it at [AGENTS.md](AGENTS.md) first. It holds the hard rules (no game data and no
+decompiled code in the repository, do not change the servers, never write into the original client, do not kill processes you did
+not start), the build and screenshot commands, a map of the code and the open problems.
+
+## License and acknowledgements
+
+ParaWorld Editor is free software under the **GNU Affero General Public License, version 3 or later**. You may use it, also commercially,
+but changed versions you distribute or run as a service must stay open under the same license. See [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT).
+
+The WildStar file formats were worked out by reverse engineering, with the help of community projects. Many thanks to their authors:
+
+| Project | Used as | License |
+|---|---|---|
+| [NexusVault](https://github.com/MarbleBag/NexusVault-Java) and [NexusVault-CLI](https://github.com/MarbleBag/NexusVault-CLI) by MarbleBag | Main format reference (binary templates for archive, `.area`, `.m3`, `.tbl`, `.tex`) | AGPL v3 |
+| [Halon](https://github.com/Narthorn/Halon) by Narthorn | Reference for the `.index` and `.archive` layout; the tools use it to read and write archives | GPL v3 |
+| [Nexus.Archive](https://github.com/NexusForever/Nexus.Archive) | Reference for reading and writing archives | GPL v3 |
+| [NexusForever](https://github.com/NexusForever/NexusForever) | Reference readers for `.area` and `.map`; the local test server of the Play button | AGPL v3 |
+| [DtblReader](https://github.com/Jadd/DtblReader) by Jadd | Viewer for `.tbl` tables | MIT |
+| [wildstar-api-docs](https://github.com/Hammster/wildstar-api-docs) by Hammster | Lua API documentation | see project |
+
+Fields that these references do not cover were found by analysing the game client and checked against the game data. See
+[NOTICE.md](NOTICE.md) for what is and is not part of this repository.
