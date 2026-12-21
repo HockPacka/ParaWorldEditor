@@ -19,6 +19,8 @@ PYTHON = ['area_reader', 'bezgelor_sync', 'check_sync', 'make_world_map', 'paraw
           'restart_server', 'server_config', 'server_sync', 'tbl_dump', 'update_server_map', 'validate_formats', 'ws_mods']
 SCRIPTS = ['nexusforever_source.ps1', 'play.ps1', 'restart_world_server.ps1', 'send_game_chat.ps1', 'start_debug_client.ps1', 'start_debug_server.ps1']
 FOLDERS = ['Halon']
+# Licence and notice files, copied when the checkout has them (the public repository does).
+LEGAL = ['LICENSE', 'COPYRIGHT', 'NOTICE.md', 'README.md']
 
 FIRST = """ParaWorld Editor
 ================
@@ -29,6 +31,10 @@ FIRST = """ParaWorld Editor
    - your private server folder: NexusForever or Bezgelor
 3. Edit terrain. Saving hands the map to the client and the server; restart the world server when the editor says so.
 Bezgelor additionally needs its game data (one button, a few minutes) and Erlang, Elixir and PostgreSQL to run.
+
+This is version 0.0.1 (Alpha). Not affiliated with NCSOFT or Carbine; no game data is included.
+ParaWorld Editor is free software under the GNU Affero General Public License v3 or later (LICENSE).
+Source code, documentation and bug reports: https://github.com/HockPacka/ParaWorldEdior
 """
 
 
@@ -48,6 +54,13 @@ def main():
         shutil.copy2(os.path.join(TOOLS, name + '.py'), os.path.join(args.out, 'tools'))
     for name in SCRIPTS:
         shutil.copy2(os.path.join(TOOLS, name), os.path.join(args.out, 'tools'))
+    # The editor loads this shader from an assets folder next to the exe.
+    shaders = os.path.join(editor, 'assets', 'shaders')
+    if os.path.isdir(shaders):
+        shutil.copytree(shaders, os.path.join(args.out, 'assets', 'shaders'))
+    for name in LEGAL:
+        if os.path.isfile(os.path.join(editor, name)):
+            shutil.copy2(os.path.join(editor, name), args.out)
     for name in FOLDERS:
         shutil.copytree(os.path.join(TOOLS, name), os.path.join(args.out, 'tools', name),
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
