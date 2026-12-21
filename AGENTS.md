@@ -26,6 +26,8 @@ set of normal files. Saving copies them into a game folder and to a private serv
 
 ## Build, test, run
 
+The full steps (installing Rust, every helper tool, the usual loop, pitfalls) are in [docs/TOOLS_AND_BUILD.md](docs/TOOLS_AND_BUILD.md). The short version:
+
 ```text
 cargo build                       # first build is long (Bevy); dev profile is optimised on purpose
 cargo test                        # about 180 unit tests run without any game files; 18 more are #[ignore]d and need a client
