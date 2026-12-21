@@ -104,7 +104,6 @@ struct ParaWorldState {
     zone_sky: zone_sky::ZoneSky,
     zone_content: zone_content::ZoneContent,
     water_tool: water_tool::WaterTool,
-    scene: usize,
     active: &'static str,
     /// "In Game" was pressed.
     play_requested: bool,
@@ -258,7 +257,7 @@ impl Default for ParaWorldState {
                     contour: if set.contains("contour") { 5 } else { 0 }, ..Default::default() }
             },
             regions: Default::default(), extras: Default::default(),
-            scene: 0, active: "Terrain Sculpt",
+            active: "Terrain Sculpt",
             play_requested: false,
             teleport_requested: false,
             check_open: false,
@@ -358,8 +357,6 @@ impl Default for ParaWorldState {
         }
     }
 }
-#[derive(Default)]
-struct Viewports { textures: Vec<egui::TextureHandle> }
 
 #[derive(Component)]
 struct ParaWorldCamera;
@@ -1305,22 +1302,6 @@ fn classic_visuals(ctx: &egui::Context) {
     style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(11.0));
     ctx.set_style_of(egui::Theme::Light,style);
 }
-fn load_scenes(ctx: &egui::Context, previews: &mut Viewports) {
-    // The source image is cropped to the original level viewport at startup.
-    // The reference screenshots of the original editor are not shipped; without them the empty view stays blank.
-    let originals: [(&[u8], (u32,u32,u32,u32)); 0] = [];
-    for (i, (source, (x,y,w,h))) in originals.iter().enumerate() {
-        if let Ok(image) = image::load_from_memory(source) {
-            let rgba = image.crop_imm(*x,*y,*w,*h).to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            previews.textures.push(ctx.load_texture(
-                format!("paraworld-viewport-{i}"),
-                egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw()),
-                egui::TextureOptions::LINEAR,
-            ));
-        }
-    }
-}
 fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
              (mut edit,mut brush_preview,mut prop_scene):(
                  ResMut<terrain_edit::TerrainEdit>,
@@ -1330,7 +1311,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
              mut paint: ResMut<terrain_paint::TerrainPaint>,
              mut clutter_paint: ResMut<clutter_paint::ClutterPaint>,
              camera_query: Query<(&Camera,&GlobalTransform),With<ParaWorldCamera>>,
-             mut previews: Local<Viewports>, mut initialized: Local<bool>,
+             mut initialized: Local<bool>,
              mut orbit: ResMut<OrbitCamera>, mut loaded: ResMut<LoadedArea>,
              mut streaming: ResMut<streaming::WorldStreaming>,
              sky_mgr: Res<sky::SkyManager>,
@@ -1341,7 +1322,6 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
              mut clutter_preview: ResMut<clutter::ClutterPreview>) -> Result {
     let ctx = contexts.ctx_mut()?;
     if !*initialized { classic_visuals(ctx); *initialized = true; }
-    if previews.textures.is_empty() { load_scenes(ctx, &mut previews); }
     // Reserve the dynamically measured window area before arranging nested panels.
     if (ctx.zoom_factor() - state.ui_zoom).abs() > 0.001 {
         ctx.set_zoom_factor(state.ui_zoom);
@@ -1373,7 +1353,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 if state.dock_visible {
                     dock_panels(ui, &mut state, &mut loaded, &client, edit.as_mut(), paint.as_mut(), clutter_paint.as_mut(), viewer.as_mut(), streaming.as_mut(), orbit.as_mut(), clutter_preview.as_mut(), &mut commands, &mut prop_scene.edit, &mut thumbs, &mut npcs);
                 }
-                viewport(ui, &mut state, &previews, orbit.as_mut(), loaded.as_mut(), streaming.as_mut(), &sky_mgr,
+                viewport(ui, &mut state, orbit.as_mut(), loaded.as_mut(), streaming.as_mut(), &sky_mgr,
                     edit.as_mut(), paint.as_mut(), clutter_paint.as_mut(),
                     brush_preview.as_mut(), &camera_query, &mut prop_scene, &mut npcs, &client, &mut commands);
             });
@@ -1949,14 +1929,11 @@ fn command(state: &mut ParaWorldState, name: &'static str) {
         "Open Model (.m3/.i3)..." => state.open_model_dialog = true,
         "Open AREA by path..." => state.open_area_path_dialog = true,
         "Choose Client Root..." | "ClientData Settings..." => state.change_client_root = true,
-        "Grimvault Preview" => { state.scene = 0; state.raw_view = false; }
-        "Aurora Preview" => { state.scene = 1; state.raw_view = false; }
-        "Blue Forest Preview" => { state.scene = 2; state.raw_view = false; }
         _ => {}
     }
 }
 fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
-            previews:&Viewports,orbit:&mut OrbitCamera,loaded:&mut LoadedArea,
+            orbit:&mut OrbitCamera,loaded:&mut LoadedArea,
             streaming:&mut streaming::WorldStreaming,
             sky_mgr:&sky::SkyManager,
             edit:&mut terrain_edit::TerrainEdit,
@@ -2937,17 +2914,6 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                 }
             } else {
                 orbit.rect=None;
-                if let Some(tex)=previews.textures.get(state.scene) {
-                    // Keep reference screenshot proportions intact on resize.
-                    let image_size=tex.size_vec2();
-                    let scale=(rect.width()/image_size.x)
-                        .min(rect.height()/image_size.y).max(0.0);
-                    let target=egui::Rect::from_center_size(
-                        rect.center(),image_size*scale);
-                    ui.painter().image(tex.id(),target,
-                        egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),
-                        egui::Color32::WHITE);
-                }
             }
             if state.grid {
                 let mut x=rect.left();

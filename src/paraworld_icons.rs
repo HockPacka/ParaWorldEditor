@@ -35,7 +35,6 @@ fn select(name: &str) -> Option<(Icon, Color32)> {
         "Land Wireframe" | "Object Wireframe" => (Wire, CYAN),
         "Hide Land Color" | "Hide Land Layers" | "Land Layer ID" => (Material, CYAN),
         "Hide Shadows" | "Dynamic Shadows" | "Lights" | "Lighting" => (Light, CYAN),
-        "Grimvault Preview" | "Aurora Preview" | "Blue Forest Preview" => (Camera, CYAN),
         "FullScreen Effects" => (Fullscreen, CYAN),
         "Select" | "Selection Mask" | "Highlight Primary" => (Cursor, STEEL),
         "Translate" | "Align Selection" => (Move, PURPLE),

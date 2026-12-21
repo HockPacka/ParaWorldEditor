@@ -228,8 +228,11 @@ def state_path():
 def check_private(path):
     """Refuse to write anything that shares its bytes with the original client."""
     original = os.path.join(ORIGINAL, os.path.relpath(path, DEBUG))
-    if os.stat(path).st_nlink > 1 or (os.path.exists(original) and os.path.samefile(path, original)):
-        raise SystemExit('%s is linked to another file, not writing to it' % path)
+    links = os.stat(path).st_nlink
+    same = os.path.exists(original) and os.path.samefile(path, original)
+    if links > 1 or same:
+        raise SystemExit('%s is linked to another file, not writing to it (%s; original client folder: %s)' % (
+            path, 'it is the same file as the original' if same else '%d hard links' % links, ORIGINAL))
 
 
 @contextlib.contextmanager

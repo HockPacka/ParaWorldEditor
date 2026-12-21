@@ -205,10 +205,7 @@ pub fn top_bar(ui_root: &mut egui::Ui, state: &mut ParaWorldState,
                         ui.checkbox(&mut state.asset_window, "Asset index");
                         ui.checkbox(&mut state.show_debug, "Performance overlay");
                         ui.separator();
-                        for name in ["3D AREA View", "Grimvault Preview", "Aurora Preview",
-                            "Blue Forest Preview"] {
-                            entry(ui, state, name);
-                        }
+                        entry(ui, state, "3D AREA View");
                     });
                 });
                 ui.menu_button("Help", |ui| {
@@ -445,26 +442,63 @@ pub fn windows(ctx: &egui::Context, state: &mut ParaWorldState, loaded: &LoadedA
 
     egui::Window::new("Keyboard shortcuts").open(&mut state.help_window).resizable(false)
         .show(ctx, |ui| {
-            egui::Grid::new("paraworld-keys").striped(true).show(ui, |ui| {
-                for (key, what) in [
-                    ("1 - 6", "Terrain, Paint, Water, Objects, NPCs, Zone"),
-                    ("+ / -", "Brush size"),
-                    ("Alt + right drag", "Brush size"),
-                    ("Shift + wheel", "Brush hardness"),
-                    ("Alt + click", "Pipette"),
-                    ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
-                    ("Ctrl+S", "Save into the game folder"),
-                    ("W A S D, Q E", "Move the camera"),
-                    ("Right / middle drag", "Turn / pan"),
-                    ("M", "Map"),
-                    ("F1 - F5", "Terrain: Shape, Refine, Level, Move, Area (again: next brush)"),
-                    ("F1 - F4", "Objects: select, move, rotate, scale"),
-                    ("R, V, Del, F, Esc", "Objects: turn, duplicate, delete, focus, cancel"),
-                ] {
-                    ui.strong(key);
-                    ui.label(what);
-                    ui.end_row();
-                }
+            // An empty key is a section heading. Every line below was checked against the input handling.
+            const SHORTCUTS: &[(&str, &str)] = &[
+                ("", "General"),
+                ("1 - 6", "Terrain, Paint, Water, Objects, NPCs, Zone"),
+                ("M", "Map"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo (also Ctrl+Shift+Z)"),
+                ("Ctrl+S", "Save into the game folder"),
+                ("Alt + 1 - 9", "Pick an entry of the texture or colour palette"),
+                ("", "Camera"),
+                ("W A S D", "Move (in the orbit view: pan over the ground)"),
+                ("Space or E / C or Q", "Up / down"),
+                ("Shift / Ctrl", "Move faster / slower"),
+                ("Right drag", "Turn the view"),
+                ("Middle drag", "Pan"),
+                ("Mouse wheel", "Zoom (in the fly view: speed)"),
+                ("", "Brush (all tools)"),
+                ("+ / -", "Brush size (also the zone border brush)"),
+                ("Alt + right drag", "Sideways: size, up and down: strength"),
+                ("Shift + wheel", "Brush hardness"),
+                ("Alt + click", "Pipette: pick a height, texture or colour"),
+                ("", "Terrain"),
+                ("F1 - F5", "Shape, Refine, Level, Move, Area (press again: next brush)"),
+                ("Ctrl (held)", "Lower instead of raise; pushes out with the pinch brush; stamp height the other way"),
+                ("Shift (held)", "Smooth"),
+                ("Ctrl + click", "Clone brush: pick the source"),
+                ("Alt + click, twice", "Plane brush: two points define the slope"),
+                ("Esc", "Chunk tool: let go of the drag, the copy, then the selection"),
+                ("", "Paint"),
+                ("Shift + drag", "Texture brush: erase"),
+                ("Ctrl (held)", "Colour brush: take the colour away again"),
+                ("Shift (held)", "Colour brush: smooth"),
+                ("", "Objects"),
+                ("F1 - F4", "Select, move, rotate, scale"),
+                ("Click / Shift + click", "Select / add to the selection"),
+                ("Alt + drag", "On an object: resize it. On the ground with a model in hand: size the new one"),
+                ("R", "Turn the model in hand by 15 degrees"),
+                ("Shift + wheel", "Turn the model in hand or the selection"),
+                ("V", "Duplicate"),
+                ("Delete or Backspace", "Delete"),
+                ("F", "Focus the camera on the selection"),
+                ("Esc", "Put the model in hand away, then clear the selection"),
+            ];
+            egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                egui::Grid::new("paraworld-keys").striped(true).show(ui, |ui| {
+                    for (key, what) in SHORTCUTS {
+                        if key.is_empty() {
+                            ui.add_space(6.0);
+                            ui.end_row();
+                            ui.heading(*what);
+                            ui.label("");
+                        } else {
+                            ui.strong(*key);
+                            ui.label(*what);
+                        }
+                        ui.end_row();
+                    }
+                });
             });
         });
 }
