@@ -53,6 +53,14 @@ pub fn remember_original(chosen: &Path) -> String {
     if !is_client(chosen) {
         return "Not a WildStar folder: Patch\\ClientData.archive is missing".into();
     }
+    // The game copy is written to; it must never be taken for the untouched client.
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if folder().is_some_and(|game| same(&game, chosen)) || chosen.join("mods_state.json").is_file() {
+        return "That is your game copy, not your own WildStar client. Choose the folder of your original installation.".into();
+    }
     let written = repository().map(|r| std::fs::write(r.join("paraworld_original_client.txt"), chosen.to_string_lossy().as_bytes()));
     match written {
         Some(Ok(())) => format!("Your WildStar client: {}", chosen.display()),
@@ -65,7 +73,8 @@ pub fn remember_original(chosen: &Path) -> String {
 pub fn choose_original() -> Option<(String, Option<PathBuf>)> {
     let chosen = rfd::FileDialog::new().set_title("Choose your WildStar folder (it holds Patch\\ClientData.archive)").pick_folder()?;
     let text = remember_original(&chosen);
-    Some((text, Some(chosen).filter(|p| is_client(p))))
+    let accepted = text.starts_with("Your WildStar client");
+    Some((text, Some(chosen).filter(|_| accepted)))
 }
 
 /// `<game>/Map/<map>` for an AREA that lies in a map folder.

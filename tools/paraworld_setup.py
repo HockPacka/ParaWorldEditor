@@ -52,8 +52,14 @@ def check():
         line('OK', 'numpy', 'Python package numpy', numpy.__version__)
     except ImportError:
         line('TODO', 'numpy', 'Python package numpy', 'Missing: open a terminal and run   python -m pip install numpy   then press Check again.')
-    line('OK' if have_original else 'TODO', 'original', 'Your WildStar client',
-         original if have_original else 'Choose the folder of your own WildStar installation (it holds Patch\\ClientData.archive). It is only read.')
+    same = have_original and os.path.normcase(os.path.abspath(original)) == os.path.normcase(os.path.abspath(game))
+    if same:
+        line('WARN', 'original', 'Your WildStar client',
+             'This is the game copy itself (%s), not your own client. Saving would refuse to write into it. '
+             'Choose the folder of your own WildStar installation instead.' % original)
+    else:
+        line('OK' if have_original else 'TODO', 'original', 'Your WildStar client',
+             original if have_original else 'Choose the folder of your own WildStar installation (it holds Patch\\ClientData.archive). It is only read.')
     if is_client(game):
         line('OK', 'game', 'Game copy (the editor saves here)', game)
     elif have_original:
