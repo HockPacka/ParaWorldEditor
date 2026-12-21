@@ -299,7 +299,7 @@ impl Default for ParaWorldState {
             search: String::new(),
             palettes: Default::default(),
             pen: Default::default(),
-            status: "ParaWorld Editor".to_string(),
+            status: concat!("ParaWorld Editor ", env!("CARGO_PKG_VERSION"), " Alpha").to_string(),
             raw_view: true,
             open_area_dialog: false,
             new_area_dialog: false,
@@ -1184,7 +1184,7 @@ fn main() {
         .insert_resource(ClearColor(Color::srgb(0.12, 0.09, 0.16)))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "ParaWorld Editor".into(),
+                title: concat!("ParaWorld Editor ", env!("CARGO_PKG_VERSION"), " Alpha").into(),
                 resolution: (1280, 760).into(),
                 resizable: true,
                 focused: std::env::var_os("PARAWORLD_AREA_CAPTURE").is_none(),

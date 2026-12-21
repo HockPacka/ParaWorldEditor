@@ -1,6 +1,6 @@
 [package]
 name = "wildstar_formats"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Native read-only WildStar AREA binary decoding shared by ParaWorld Editor"
 license = "AGPL-3.0-or-later"

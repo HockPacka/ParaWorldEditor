@@ -9,12 +9,14 @@ Built in Rust with Bevy. It reads and writes the real game files, so your work i
 
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue)
-![Status](https://img.shields.io/badge/status-early_work_in_progress-yellow)
+![Version](https://img.shields.io/badge/version-0.0.1_alpha-yellow)
 ![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)
 
 </div>
 
 > **Not affiliated with NCSOFT or Carbine. No game data is included: you need your own WildStar client.** See [NOTICE.md](NOTICE.md).
+>
+> **Version 0.0.1 (Alpha).** Expect missing features and rough edges.
 >
 > **Heads up:** this program was written **entirely with AI** (see [About this project](#about-this-project)). It is checked against real
 > game files and automated tests, not by a large group of users. Back up your game folder and your maps before you edit them.
@@ -147,7 +149,7 @@ with the exe, the tools and a first-start note.
 
 On the first start the settings open by themselves with a checklist of what is still missing:
 
-1. **Your WildStar folder.** The editor finds `ClientData` (and `ClientDataEN`) by itself. This folder is only read.
+1. **Your WildStar folder.** Choose it once. The editor finds `ClientData` (and `ClientDataEN`) by itself, reads its models, textures and tables from there, and makes the game copy from it. This folder is only read.
 2. **A game copy.** The editor makes a copy of the client (about 16 GB, once; `python tools/ws_mods.py setup` does the same). Everything
    you save goes into this copy, never into your original client. By default it is called `WildStarDebug`.
 3. **Your private server folder:** NexusForever or Bezgelor (only needed for Play).

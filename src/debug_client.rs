@@ -12,7 +12,7 @@ pub(crate) fn repository() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn is_client(folder: &Path) -> bool {
+pub(crate) fn is_client(folder: &Path) -> bool {
     folder.join("Patch").join("ClientData.archive").is_file()
 }
 
@@ -42,17 +42,30 @@ pub fn choose() -> Option<String> {
     })
 }
 
-/// Ask for the folder of the user's own WildStar client (only read; the game copy is made from it).
-pub fn choose_original() -> Option<String> {
-    let chosen = rfd::FileDialog::new().set_title("Choose your WildStar folder (it holds Patch\\ClientData.archive)").pick_folder()?;
-    if !is_client(&chosen) {
-        return Some("Not a WildStar folder: Patch\\ClientData.archive is missing".into());
+/// The folder of the user's own WildStar client, if one was chosen (only read; the game copy is made from it).
+pub fn original_folder() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(repository()?.join("paraworld_original_client.txt")).ok()?;
+    Some(PathBuf::from(text.trim())).filter(|p| is_client(p))
+}
+
+/// Remember `chosen` as the user's own WildStar client. Returns a text for the status line.
+pub fn remember_original(chosen: &Path) -> String {
+    if !is_client(chosen) {
+        return "Not a WildStar folder: Patch\\ClientData.archive is missing".into();
     }
     let written = repository().map(|r| std::fs::write(r.join("paraworld_original_client.txt"), chosen.to_string_lossy().as_bytes()));
-    Some(match written {
+    match written {
         Some(Ok(())) => format!("Your WildStar client: {}", chosen.display()),
         _ => "Could not remember the client folder".into(),
-    })
+    }
+}
+
+/// Ask for the folder of the user's own WildStar client. Returns the status text and, when the folder is
+/// a usable client, the folder itself (the editor then also reads its assets from there: one choice, not two).
+pub fn choose_original() -> Option<(String, Option<PathBuf>)> {
+    let chosen = rfd::FileDialog::new().set_title("Choose your WildStar folder (it holds Patch\\ClientData.archive)").pick_folder()?;
+    let text = remember_original(&chosen);
+    Some((text, Some(chosen).filter(|p| is_client(p))))
 }
 
 /// `<game>/Map/<map>` for an AREA that lies in a map folder.

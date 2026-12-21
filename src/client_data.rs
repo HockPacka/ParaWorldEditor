@@ -122,6 +122,10 @@ impl ClientFiles {
             picker=picker.set_directory(&self.root_text);
         }
         if let Some(folder)=picker.pick_folder(){
+            // The same folder is also the client the game copy is made from, unless one was chosen already.
+            if crate::debug_client::original_folder().is_none()&&crate::debug_client::is_client(&folder){
+                crate::debug_client::remember_original(&folder);
+            }
             self.root_text=folder.to_string_lossy().into_owned();
             self.begin_scan();
         }
@@ -157,30 +161,25 @@ pub fn settings_panel(ctx:&egui::Context,assets:&mut ClientFiles){
         .default_size(egui::vec2(560.,225.))
         .default_pos(ctx.content_rect().center()-egui::vec2(280.,110.))
         .show(ctx,|ui|{
-            ui.heading("WildStar ClientData");
-            ui.label("Optional: ParaWorld can start and edit standalone AREA terrain without a ClientData root.");
-            ui.label("For textured terrain, M3/I3 assets, TBL references and world streaming, select the game data folder.");
-            ui.horizontal(|ui|{
-                ui.add_enabled_ui(!assets.scanning,|ui|{
-                    ui.add(egui::TextEdit::singleline(&mut assets.root_text)
-                        .desired_width((ui.available_width()-110.).max(120.))
-                        .hint_text("WildStar root or ClientData directory"));
-                    if ui.button("Browse...").clicked(){assets.choose_root();}
+            ui.label("Choose your WildStar folder once (step 1 below). The editor reads its models, textures and tables from there and");
+            ui.label("makes the game copy from it. Without it, standalone AREA terrain can still be edited.");
+            ui.label(&assets.status);
+            if assets.scanning{ui.spinner();}
+            ui.collapsing("Advanced: use another folder for the assets (for example an unpacked ClientData)",|ui|{
+                ui.horizontal(|ui|{
+                    ui.add_enabled_ui(!assets.scanning,|ui|{
+                        ui.add(egui::TextEdit::singleline(&mut assets.root_text)
+                            .desired_width((ui.available_width()-110.).max(120.))
+                            .hint_text("WildStar root or ClientData directory"));
+                        if ui.button("Browse...").clicked(){assets.choose_root();}
+                    });
+                });
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(!assets.scanning,egui::Button::new("Validate and index")).clicked(){assets.begin_scan();}
+                    if ui.add_enabled(!assets.scanning && (assets.ready() || !assets.root_text.is_empty()),
+                        egui::Button::new("Disconnect")).clicked(){assets.clear_root();}
                 });
             });
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!assets.scanning,
-                    egui::Button::new("Validate and index")).clicked(){
-                    assets.begin_scan();
-                }
-                if ui.add_enabled(!assets.scanning && (assets.ready() || !assets.root_text.is_empty()),
-                    egui::Button::new("Disconnect")).clicked(){
-                    assets.clear_root();
-                }
-                if assets.scanning{ui.spinner();}
-            });
-            ui.separator();
-            ui.label(&assets.status);
             ui.separator();
             ui.heading("Setup: client, game copy and server");
             if !crate::setup::asked(){crate::setup::refresh();}
@@ -202,7 +201,13 @@ pub fn settings_panel(ctx:&egui::Context,assets:&mut ClientFiles){
                     ui.add_space(24.);
                     match step.key.as_str(){
                         "original"=>if ui.button("Choose your WildStar folder...").clicked(){
-                            assets.status=crate::debug_client::choose_original().unwrap_or_else(||assets.status.clone());
+                            if let Some((text,folder))=crate::debug_client::choose_original(){
+                                assets.status=text;
+                                if let Some(folder)=folder{
+                                    assets.root_text=folder.to_string_lossy().into_owned();
+                                    assets.begin_scan();
+                                }
+                            }
                             crate::setup::refresh();
                         },
                         "game"=>{
