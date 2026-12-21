@@ -12,7 +12,9 @@ foreach ($name in 'MariaDB', 'RabbitMQ') {
         catch { throw "The $name service is stopped and could not be started. Start it in services.msc (as administrator)." }
     }
 }
-$source = Join-Path $PSScriptRoot '..\NexusForever\Source'
+# The server named in paraworld_server.json, else the NexusForever folder next to the tools.
+. (Join-Path $PSScriptRoot 'nexusforever_source.ps1')
+$source = Get-NexusForeverSource
 foreach ($name in 'AuthServer', 'StsServer', 'WorldServer') {
     if (Get-Process "NexusForever.$name" -ErrorAction SilentlyContinue) {
         "$name is already running"

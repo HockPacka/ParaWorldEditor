@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = ROOT + os.sep + 'tools'
 PYTHON = ['area_reader', 'bezgelor_sync', 'check_sync', 'make_world_map', 'paraworld_setup', 'register_world',
           'restart_server', 'server_config', 'server_sync', 'tbl_dump', 'update_server_map', 'validate_formats', 'ws_mods']
-SCRIPTS = ['play.ps1', 'restart_world_server.ps1', 'send_game_chat.ps1', 'start_debug_client.ps1', 'start_debug_server.ps1']
+SCRIPTS = ['nexusforever_source.ps1', 'play.ps1', 'restart_world_server.ps1', 'send_game_chat.ps1', 'start_debug_client.ps1', 'start_debug_server.ps1']
 FOLDERS = ['Halon']
 
 FIRST = """ParaWorld Editor

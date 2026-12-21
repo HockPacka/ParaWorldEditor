@@ -1,7 +1,9 @@
 # Restarts only the NexusForever world server (it reads tables and terrain once at start).
 # Auth and sts keep running; the game has to log in again afterwards.
 $ErrorActionPreference = 'Stop'
-$dir = Join-Path $PSScriptRoot '..\NexusForever\Source\NexusForever.WorldServer\bin\Debug\net10.0'
+# The server named in paraworld_server.json, else the NexusForever folder next to the tools.
+. (Join-Path $PSScriptRoot 'nexusforever_source.ps1')
+$dir = Join-Path (Get-NexusForeverSource) 'NexusForever.WorldServer\bin\Debug\net10.0'
 $exe = Join-Path $dir 'NexusForever.WorldServer.exe'
 if (-not (Test-Path $exe)) { throw "$exe is missing. Build NexusForever first." }
 $env:Urls = 'http://localhost:5000'
