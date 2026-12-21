@@ -1,0 +1,40 @@
+[package]
+name = "ParaWorldEditor"
+version = "0.1.0"
+edition = "2024"
+description = "ParaWorld Editor: world editor built with Bevy"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+bevy = "0.20.1"
+bevy_egui = "0.43.1"
+half = "2.7.1"
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "tga", "dds", "hdr", "ico", "pnm", "ff"] }
+wildstar_formats = { path = "crates/wildstar_formats" }
+rfd = "0.17.2"
+# Only for the window icon; the version Bevy already uses.
+winit = { version = "0.30", default-features = false }
+
+# Optimize performance-critical parsing, decompression and texture baking
+[profile.dev.package.ParaWorldEditor]
+opt-level = 2
+debug = 0
+codegen-units = 16
+
+# Bevy, wgpu and egui are unusably slow without optimisation; this also covers
+# every other dependency. The entries for our own crates take precedence.
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+# Archive reads are unusably slow without optimisation.
+[profile.dev.package.lzma-rs]
+opt-level = 3
+
+[profile.dev.package.wildstar_formats]
+opt-level = 3
+debug = 0
+
+[workspace]
+members = ["crates/wildstar_formats"]
+resolver = "3"
