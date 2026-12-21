@@ -9,7 +9,7 @@ use bevy_egui::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, Ui};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Icon {
     FileNew, Folder, Save, SaveAs, Power, Undo, Redo, Scissors, Copy, Paste,
-    Delete, Eye, Cube, Wire, Material, Light, Camera, Fullscreen, Cursor, Move,
+    Delete, Eye, Cube, Wire, Material, Light, Fullscreen, Cursor, Move,
     Rotate, Scale, Mountain, Raise, Lower, Smooth, Noise, Stamp, Brush, Palette,
     Water, Link, Layers, Ungroup, Tiles, TileNew, Settings, Sync, World, Tree,
     Sun, Cloud, Fog, Skybox, Weather, Help, Keyboard, Ruler, Pivot, Snap,
@@ -160,7 +160,6 @@ fn paint_shape(p:&Pen<'_>,i:Icon){
         Wire => {p.rect(4.,4.,12.,12.);p.line(&[(4.,4.),(9.,1.),(18.,5.),(16.,16.)]);p.line(&[(16.,4.),(18.,5.)]);p.line(&[(4.,16.),(9.,19.),(18.,16.)]);}
         Material => {p.rect(2.,2.,16.,16.);p.rect(2.,2.,8.,8.);p.rect(10.,10.,8.,8.);}
         Light => {p.circle(10.,8.,5.);p.line(&[(7.,12.),(7.,15.),(13.,15.),(13.,12.)]);p.line(&[(8.,18.),(12.,18.)]);}
-        Camera => {p.rect(2.,6.,13.,10.);p.closed(&[(15.,9.),(19.,6.),(19.,16.),(15.,13.)]);p.circle(9.,11.,2.5);}
         Fullscreen => {p.line(&[(2.,8.),(2.,2.),(8.,2.)]);p.line(&[(12.,2.),(18.,2.),(18.,8.)]);p.line(&[(18.,12.),(18.,18.),(12.,18.)]);p.line(&[(8.,18.),(2.,18.),(2.,12.)]);}
         Cursor => {p.closed(&[(3.,2.),(4.,17.),(8.,13.),(11.,18.),(14.,16.),(11.,11.),(17.,9.)]);}
         Move => {p.line(&[(10.,2.),(10.,18.)]);p.line(&[(2.,10.),(18.,10.)]);p.line(&[(7.,5.),(10.,2.),(13.,5.)]);p.line(&[(7.,15.),(10.,18.),(13.,15.)]);p.line(&[(5.,7.),(2.,10.),(5.,13.)]);p.line(&[(15.,7.),(18.,10.),(15.,13.)]);}
