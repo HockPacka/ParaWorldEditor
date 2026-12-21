@@ -16,8 +16,8 @@ Built in Rust with Bevy. It reads and writes the real game files, so your work i
 
 > **Not affiliated with NCSOFT or Carbine. No game data is included: you need your own WildStar client.** See [NOTICE.md](NOTICE.md).
 >
-> **Heads up:** the editor is young. Much of it was written with the help of AI and checked against real game files and
-> automated tests, not by a large group of users. Back up your game folder and your maps before you edit them.
+> **Heads up:** this program was written **entirely with AI** (see [About this project](#about-this-project)). It is checked against real
+> game files and automated tests, not by a large group of users. Back up your game folder and your maps before you edit them.
 
 ## Contents
 
@@ -35,8 +35,9 @@ Built in Rust with Bevy. It reads and writes the real game files, so your work i
 12. [Known limits](#known-limits)
 13. [Troubleshooting](#troubleshooting)
 14. [Documentation index](#documentation-index)
-15. [Contributing, including with an AI assistant](#contributing-including-with-an-ai-assistant)
-16. [License and acknowledgements](#license-and-acknowledgements)
+15. [About this project](#about-this-project)
+16. [Contributing, including with an AI assistant](#contributing-including-with-an-ai-assistant)
+17. [License and acknowledgements](#license-and-acknowledgements)
 
 ## What it is
 
@@ -265,6 +266,25 @@ docs/                      format descriptions, build and tool guide, Bezgelor s
 * [docs/](docs/): the file format descriptions listed above, and [docs/bezgelor_einrichten.md](docs/bezgelor_einrichten.md)
 * [docs/editor/](docs/editor/): notes per feature (terrain sculpting, texture paint, zones, clutter, models, render options, new area, fast builds)
 * [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [NOTICE.md](NOTICE.md), [COPYRIGHT](COPYRIGHT), [LICENSE](LICENSE)
+
+## About this project
+
+**All of the editor's code and documentation was written by AI** (Claude, working in the Claude Code app; only the bundled Halon library in `tools/` is third-party),
+directed step by step by one person. Every change was built, run and compared with the real game; the AI did not simply emit code and
+leave it.
+
+The person behind it is not a software developer. Their field is **3D modelling and world design**, and they build these tools
+because the workflow they need did not exist: a way to shape terrain, paint it, dress it with models and see it in the real game
+quickly, without leaving the file formats behind. That is why the editor is built around the maker's own work (sculpting, painting,
+placing, playing) rather than around engine internals.
+
+What this means for you:
+
+* The code works for the workflows it was made for, but it has seen fewer eyes than a typical project. Expect rough edges and read
+  the [known limits](#known-limits).
+* Reviews and bug reports are especially welcome, from developers as well as from artists and designers who use it.
+* Contributing with an AI assistant is encouraged and explicitly supported: [AGENTS.md](AGENTS.md) is written for it.
+* Tell us when something behaves differently from the game. The goal is a faithful tool, and the game is the reference.
 
 ## Contributing, including with an AI assistant
 
