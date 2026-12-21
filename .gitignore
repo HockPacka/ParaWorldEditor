@@ -4,4 +4,4 @@ __pycache__/
 *.pyc
 paraworld_*.txt
 paraworld_server.json
-WildStar*/
+/WildStar*/
