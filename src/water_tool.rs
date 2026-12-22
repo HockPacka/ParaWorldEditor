@@ -44,6 +44,10 @@ pub struct WaterTool {
 }
 
 impl WaterTool {
+    /// Changes with the content of the edits, 0 for none.
+    pub fn mark(&self) -> u64 { crate::file_menu::mark(self.edits.iter().map(|(p, e)| (p, &e.bytes))) }
+    pub fn forget(&mut self) { self.edits.clear(); }
+
     /// Whether clicks in the view belong to this tool.
     pub fn takes_clicks(&self) -> bool {
         self.open && self.click

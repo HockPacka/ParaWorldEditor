@@ -9,6 +9,7 @@ use bevy_egui::egui;
 
 use crate::npc_data::{Kind, Npc, NpcData, kind_name};
 use crate::npc_write;
+use crate::world_db::Login;
 use crate::prop_edit::{self, Gizmo, Mode, Mouse, Pose, PropEdit, View};
 
 /// Most entities shown at once, the nearest first.
@@ -18,6 +19,7 @@ const STEP: f32 = 32.0;
 const NAME_DISTANCE: f32 = 150.0;
 const NAMES: usize = 60;
 const PICK: f32 = 18.0;
+const MOST_HEALTH: u32 = 100_000_000;
 
 /// Marks the entity of an NPC, so the prop editor leaves it alone.
 #[derive(Component)]
@@ -42,10 +44,12 @@ struct Editor {
     kind: Option<u32>,
     level: u32,
     yaw: f32,
-    /// Entity the three fields below belong to.
+    /// Entity the fields below belong to.
     of: Option<u32>,
     edit_level: u32,
     edit_health: u32,
+    /// Level and health as they are saved.
+    saved: (u32, u32),
     delete_asked: bool,
     message: String,
     opened: bool,
@@ -72,6 +76,10 @@ pub struct NpcLayer {
     chosen_at: Option<Vec3>,
     focus: Option<[f32; 3]>,
     camera: Vec3,
+    /// The world database login being entered.
+    login: Option<Login>,
+    /// `SERVER_CHOICES` when the data was read.
+    server: usize,
 }
 
 impl Default for NpcLayer {
@@ -83,6 +91,7 @@ impl Default for NpcLayer {
             visible: std::env::var_os("PARAWORLD_NPCS").is_some(), selected: None, radius: 300.0, filter: String::new(), world: None,
             data: NpcData::default(), map: None, loading: None, error: None,
             spawned: HashMap::new(), chosen_at: None, focus: None, camera: Vec3::ZERO,
+            login: None, server: 0,
         }
     }
 }
@@ -102,7 +111,7 @@ impl NpcLayer {
             .or_else(|| self.data.map_worlds.first().copied())
     }
 
-    fn in_world(&self) -> impl Iterator<Item = &Npc> {
+    pub fn in_world(&self) -> impl Iterator<Item = &Npc> {
         let world = self.shown_world();
         self.data.npcs.iter().filter(move |n| Some(n.world) == world)
     }
@@ -172,14 +181,21 @@ impl NpcLayer {
         used
     }
 
+    /// What to tell after a change; every change is saved at once.
+    pub fn saved_text(&self) -> String {
+        if self.data.bezgelor { "Saved. Press Play to see it in game (restarts Bezgelor)." }
+        else { "Saved in the database. Press Play to see it in game." }.into()
+    }
+
     fn store(&mut self, area_at: &dyn Fn(Vec3) -> u32) {
         let Some(before) = self.pending.take() else { return };
+        let saved = self.saved_text();
         let Some(npc) = self.data.npcs.iter_mut().find(|n| n.id == before.id) else { return };
         let area = area_at(Vec3::from_array(npc.position));
         match npc_write::set_position(npc.id, area, npc.position, npc.rotation) {
             Ok(()) => {
                 npc.area = area;
-                self.editor.message = "Saved in the database. Press Play to see it in game.".into();
+                self.editor.message = saved;
             }
             Err(error) => {
                 (npc.position, npc.rotation) = (before.position, before.rotation);
@@ -204,32 +220,70 @@ impl NpcLayer {
     }
 
     fn place(&mut self, at: Vec3, area: u32) {
-        let Some(kind) = self.editor.kind.and_then(|k| self.data.kinds.iter().find(|c| c.creature == k)).cloned()
-        else {
+        let Some(creature) = self.editor.kind else {
             self.editor.message = "Choose a creature in the list first.".into();
             return;
         };
-        let Some(world) = self.shown_world() else {
-            self.editor.message = "No world uses this map.".into();
-            return;
-        };
-        let spawn = npc_write::Spawn { world, creature: kind.creature, area, position: at.to_array(),
-            yaw: self.editor.yaw.to_radians(), level: self.editor.level, faction: kind.faction };
-        match npc_write::place(&spawn) {
-            Ok(id) => {
-                let Kind { name, display, model, scale, creature, faction } = kind;
-                self.editor.message = format!("{name} placed. Press Play to see it in game.");
-                self.data.npcs.push(Npc {
-                    id, creature, world, area, position: spawn.position,
-                    rotation: [spawn.yaw, 0.0, 0.0], display, name, model, scale,
-                    factions: [faction, faction], level: Some(spawn.level),
-                    health: Some(spawn.level * 200), ..Npc::default()
-                });
-                self.selected = Some(id);
-                self.chosen_at = None;
+        self.editor.message = match self.add(creature, at, area, self.editor.yaw.to_radians(), self.editor.level) {
+            Ok(_) => {
+                let name = self.selection().map(|n| n.name.clone()).unwrap_or_default();
+                format!("{name} placed. {}", self.saved_text())
             }
-            Err(error) => self.editor.message = error,
+            Err(error) => error,
+        };
+    }
+
+    /// Place a creature of the catalog, select it and return its id.
+    pub fn add(&mut self, creature: u32, at: Vec3, area: u32, yaw: f32, level: u32) -> Result<u32, String> {
+        let kind = self.data.kinds.iter().find(|k| k.creature == creature).cloned()
+            .ok_or_else(|| format!("No creature {creature} with a model"))?;
+        let world = self.shown_world().ok_or("No world uses this map.")?;
+        let spawn = npc_write::Spawn { world, creature, area, position: at.to_array(), yaw, level,
+            faction: kind.faction, display: kind.display };
+        let id = npc_write::place(&spawn)?;
+        let Kind { name, display, model, scale, faction, .. } = kind;
+        self.data.npcs.push(Npc {
+            id, creature, world, area, position: spawn.position,
+            rotation: [yaw, 0.0, 0.0], display, name, model, scale,
+            factions: [faction, faction], level: Some(level),
+            health: Some(level * 200), ..Npc::default()
+        });
+        self.selected = Some(id);
+        self.chosen_at = None;
+        Ok(id)
+    }
+
+    pub fn move_to(&mut self, id: u32, at: Vec3, area: u32, yaw: Option<f32>, commands: &mut Commands) -> Result<(), String> {
+        let npc = self.data.npcs.iter_mut().find(|n| n.id == id).ok_or_else(|| format!("No NPC {id}"))?;
+        let [old, pitch, roll] = npc.rotation;
+        let rotation = [yaw.unwrap_or(old), pitch, roll];
+        npc_write::set_position(id, area, at.to_array(), rotation)?;
+        (npc.position, npc.rotation, npc.area) = (at.to_array(), rotation, area);
+        self.follow(id, commands);
+        self.chosen_at = None;
+        Ok(())
+    }
+
+    /// Delete an NPC and return its name.
+    pub fn remove(&mut self, id: u32, commands: &mut Commands) -> Result<String, String> {
+        let name = self.data.npcs.iter().find(|n| n.id == id).map(|n| n.name.clone())
+            .ok_or_else(|| format!("No NPC {id}"))?;
+        npc_write::delete(id)?;
+        self.data.npcs.retain(|n| n.id != id);
+        if self.selected == Some(id) { self.selected = None; }
+        self.respawn(id, commands);
+        Ok(name)
+    }
+
+    pub fn kinds(&self) -> &[Kind] { &self.data.kinds }
+
+    /// Whether the NPCs of the map `open` are there, or why they never will be.
+    pub fn loaded(&self, open: Option<&str>) -> Result<bool, String> {
+        if self.map.as_deref() != open || self.loading.is_some()
+            || self.server != crate::debug_client::SERVER_CHOICES.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
         }
+        self.error.clone().map_or(Ok(true), Err)
     }
 
     /// Keep the shown data in step with a database change.
@@ -239,7 +293,7 @@ impl NpcLayer {
                 if let Some(npc) = self.data.npcs.iter_mut().find(|n| n.id == id) {
                     apply(npc);
                 }
-                self.editor.message = "Saved in the database. Press Play to see it in game.".into();
+                self.editor.message = self.saved_text();
             }
             Err(error) => self.editor.message = error,
         }
@@ -262,6 +316,9 @@ impl NpcLayer {
             self.editor.opened = true;
             self.visible = true;
         }
+        if self.data.bezgelor {
+            ui.small("Server: Bezgelor. It keeps NPCs in a file, no database login is needed.");
+        }
         if ui.checkbox(&mut self.visible, "Show NPCs").changed() {
             self.chosen_at = None;
         }
@@ -271,15 +328,22 @@ impl NpcLayer {
         if self.loading.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading the database and client tables...");
+                ui.label("Reading the server's NPCs and the client tables...");
             });
             return;
         }
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::DARK_RED, error);
-            if ui.button("Reload").clicked() {
-                self.map = None;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Reload").clicked() {
+                    self.map = None;
+                }
+                if ui.button("Choose server folder...").clicked()
+                    && let Some(text) = crate::debug_client::choose_server() {
+                    self.editor.message = text;
+                }
+            });
+            self.login_panel(ui);
             return;
         }
         ui.horizontal(|ui| {
@@ -288,6 +352,13 @@ impl NpcLayer {
         });
         if !self.editor.message.is_empty() {
             ui.label(&self.editor.message);
+        }
+        if self.data.bezgelor {
+            if let Some(error) = crate::bezgelor_npcs::error() {
+                ui.colored_label(egui::Color32::DARK_RED, error);
+            } else if crate::bezgelor_npcs::writing() {
+                ui.small("Writing the server's spawn file...");
+            }
         }
         ui.separator();
         match self.editor.click {
@@ -318,6 +389,60 @@ impl NpcLayer {
                 self.map = None;
             }
         });
+        if !self.data.bezgelor {
+            ui.collapsing("World database", |ui| self.login_panel(ui));
+        }
+    }
+
+    /// The login of a NexusForever world database, for servers without a `WorldServer.json` here.
+    fn login_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(folder) = crate::debug_client::server_folder()
+            .filter(|f| crate::debug_client::server_kind_of(f) != "bezgelor") else { return };
+        let login = self.login.get_or_insert_with(|| Login::find(&folder).unwrap_or_default());
+        egui::Grid::new("world-login").num_columns(2).show(ui, |ui| {
+            for (label, value) in [("Host", &mut login.host), ("Database", &mut login.database), ("User", &mut login.user)] {
+                ui.label(label);
+                ui.text_edit_singleline(value);
+                ui.end_row();
+            }
+            ui.label("Password");
+            ui.add(egui::TextEdit::singleline(&mut login.password).password(true));
+            ui.end_row();
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut login.port));
+            ui.end_row();
+        });
+        if ui.button("Connect").clicked() {
+            match login.check().and_then(|()| login.remember(&folder)) {
+                Ok(()) => {
+                    self.map = None;
+                    self.login = None;
+                    self.editor.message = "Connected.".into();
+                }
+                Err(error) => self.editor.message = error,
+            }
+        }
+        if self.error.is_some() && !self.editor.message.is_empty() {
+            ui.label(&self.editor.message);
+        }
+        ui.small("Kept as plain text in your Windows profile. The server itself is not changed.");
+    }
+
+    /// Save level and health of the creature being edited, if they were changed.
+    fn save_stats(&mut self) {
+        let edited = (self.editor.edit_level, self.editor.edit_health);
+        let Some(id) = self.editor.of.filter(|_| edited != self.editor.saved) else { return };
+        if !self.data.npcs.iter().any(|n| n.id == id) {
+            return;
+        }
+        let result = npc_write::set_stats(id, edited.0, edited.1);
+        // Not tried again every frame: a failed change goes back to what is saved.
+        if result.is_ok() {
+            self.editor.saved = edited;
+        } else {
+            (self.editor.edit_level, self.editor.edit_health) = self.editor.saved;
+        }
+        self.change(result, id, |n| (n.level, n.health) = (Some(edited.0), Some(edited.1)));
     }
 
     fn catalog(&mut self, ui: &mut egui::Ui) {
@@ -352,25 +477,33 @@ impl NpcLayer {
             return;
         };
         if self.editor.of != Some(npc.id) {
+            self.save_stats();
             self.editor.of = Some(npc.id);
-            self.editor.edit_level = npc.level.unwrap_or(1);
-            self.editor.edit_health = npc.health.unwrap_or(100);
+            self.editor.edit_level = npc.level.unwrap_or(1).max(1);
+            self.editor.edit_health = npc.health.unwrap_or(100).clamp(1, MOST_HEALTH);
+            self.editor.saved = (self.editor.edit_level, self.editor.edit_health);
             self.editor.delete_asked = false;
         }
         ui.label(egui::RichText::new(&npc.name).strong());
         ui.small(format!("{} | entity {} | creature {}", kind_name(npc.kind), npc.id, npc.creature));
-        ui.add(egui::Slider::new(&mut self.editor.edit_level, 1..=50).text("level"));
+        // A creature above 50 keeps its level.
+        let highest = self.editor.saved.0.max(50);
+        let level = ui.add(egui::Slider::new(&mut self.editor.edit_level, 1..=highest).text("level"));
+        let mut busy = level.dragged() || level.has_focus();
+        if self.data.bezgelor {
+            ui.small("The server works the health out from the level.");
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("health");
+                let health = ui.add(egui::DragValue::new(&mut self.editor.edit_health).range(1..=MOST_HEALTH).speed(10));
+                busy |= health.dragged() || health.has_focus();
+            });
+        }
+        // The number field of the slider has its own focus.
+        if !busy && !ui.ctx().egui_wants_keyboard_input() && !ui.input(|i| i.pointer.any_down()) {
+            self.save_stats();
+        }
         ui.horizontal(|ui| {
-            ui.label("health");
-            ui.add(egui::DragValue::new(&mut self.editor.edit_health).range(1..=10_000_000).speed(10));
-        });
-        ui.horizontal(|ui| {
-            let (level, health) = (self.editor.edit_level, self.editor.edit_health);
-            let differs = npc.level != Some(level) || npc.health != Some(health);
-            if ui.add_enabled(differs, egui::Button::new("Apply")).clicked() {
-                self.change(npc_write::set_stats(npc.id, level, health), npc.id,
-                    |n| (n.level, n.health) = (Some(level), Some(health)));
-            }
             if ui.button("Focus").clicked() {
                 self.focus = Some(npc.position);
             }
@@ -379,15 +512,10 @@ impl NpcLayer {
                 if !self.editor.delete_asked {
                     self.editor.delete_asked = true;
                 } else {
-                    match npc_write::delete(npc.id) {
-                        Ok(()) => {
-                            self.data.npcs.retain(|n| n.id != npc.id);
-                            self.selected = None;
-                            self.respawn(npc.id, commands);
-                            self.editor.message = format!("{} deleted.", npc.name);
-                        }
-                        Err(error) => self.editor.message = error,
-                    }
+                    self.editor.message = match self.remove(npc.id, commands) {
+                        Ok(name) => format!("{name} deleted."),
+                        Err(error) => error,
+                    };
                 }
             }
         });
@@ -496,6 +624,14 @@ pub fn update_npcs(
     let layer = &mut *layer;
     let map = streaming.active_map.as_ref().map(|m| m.name.clone());
     let show = layer.visible && map.is_some();
+    // Another server: its NPCs are read before anything can be written there.
+    let choices = crate::debug_client::SERVER_CHOICES.load(std::sync::atomic::Ordering::SeqCst);
+    if layer.server != choices {
+        layer.server = choices;
+        (layer.map, layer.login, layer.loading, layer.pending, layer.editor.of) = (None, None, None, None, None);
+        layer.data = NpcData::default();
+        layer.chosen_at = None;
+    }
     layer.camera = orbit.origin();
 
     if let Some(result) = layer.loading.as_ref().and_then(|r| r.lock().ok()?.try_recv().ok()) {
@@ -507,7 +643,7 @@ pub fn update_npcs(
         }
     }
     if show && layer.loading.is_none() && layer.map != map
-        && let Some(index) = client.index.as_ref().filter(|_| client.ready())
+        && let Some(index) = client.index.as_deref().filter(|_| client.ready())
     {
         let (sender, receiver) = channel();
         let (index, name) = (index.clone(), map.clone().unwrap_or_default());
@@ -517,6 +653,7 @@ pub fn update_npcs(
         layer.loading = Some(Mutex::new(receiver));
         layer.map = map.clone();
         layer.data = NpcData::default();
+        layer.editor.of = None;
         layer.world = None;
         layer.editor.searched = None;
         layer.selected = None;

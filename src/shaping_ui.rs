@@ -3,13 +3,14 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 
 use crate::combine::Combine;
-use crate::shaping::{self, Mirror};
+use crate::shaping::{self, Curve, Mirror, Traces};
 use crate::terrain_edit::{StampShape, TerrainEdit};
 
 /// Limits of every sculpt and paint brush.
-pub fn masks(ui: &mut egui::Ui, edit: &mut TerrainEdit, selected_texture: Option<u32>) {
+pub fn masks(ui: &mut egui::Ui, edit: &mut TerrainEdit, selected_texture: Option<u32>, show: &mut bool) {
     let masks = &mut edit.options.masks;
-    let on = [masks.slope_on, masks.height_on, masks.texture_on, !masks.protected.is_empty()]
+    let on = [masks.slope_on, masks.height_on, masks.texture_on, masks.curve != Curve::Any,
+        masks.traces.is_some() && masks.trace != Traces::Any, !masks.protected.is_empty()]
         .iter().filter(|&&v| v).count();
     let title = if on == 0 { "Brush masks".to_string() } else { format!("Brush masks ({on} active)") };
     egui::CollapsingHeader::new(title).id_salt("paraworld-masks").show(ui, |ui| {
@@ -33,6 +34,31 @@ pub fn masks(ui: &mut egui::Ui, edit: &mut TerrainEdit, selected_texture: Option
                 }
             });
         }
+        ui.horizontal(|ui| {
+            ui.label("Only on");
+            for (curve, name, help) in [(Curve::Any, "all", "No limit"),
+                (Curve::Edges, "edges", "Ridges, crests and upper edges"),
+                (Curve::Hollows, "hollows", "Gullies, valley floors and the foot of slopes")] {
+                ui.selectable_value(&mut masks.curve, curve, name).on_hover_text(help);
+            }
+        });
+        if masks.curve != Curve::Any {
+            ui.add(egui::Slider::new(&mut masks.curve_size, 2.0..=60.0).logarithmic(true).suffix(" m").text("Width"))
+                .on_hover_text("Small finds fine edges, large finds whole ridges and valleys.");
+            ui.add(egui::Slider::new(&mut masks.curve_least, 0.02..=0.6).logarithmic(true).text("Sharpness"))
+                .on_hover_text("Lower also accepts gentle bends.");
+        }
+        if masks.traces.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Water erosion");
+                ui.selectable_value(&mut masks.trace, Traces::Any, "all").on_hover_text("No limit");
+                for (trace, name, help) in Traces::ALL {
+                    ui.selectable_value(&mut masks.trace, trace, name).on_hover_text(help);
+                }
+            });
+        }
+        ui.checkbox(show, "Show where brushes act (green)")
+            .on_hover_text("Without the texture limit. Updated after each stroke.");
         if !masks.protected.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("Protected ground (red)");

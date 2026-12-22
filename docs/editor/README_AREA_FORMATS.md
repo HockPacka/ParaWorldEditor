@@ -38,7 +38,7 @@ The role of unknown flags, all subchunk payloads, alternate texture paths, BC1/B
 
 ## ParaWorld interface
 
-Open **File → Open AREA…**, then **Window → AREA Inspector**, or choose the **AREA** dock tab. Select a cell from 0–255 to inspect its real data. The AREA dock also offers five terrain preview modes:
+Open **File → Open file…**, then **Window → AREA Inspector**, or choose the **AREA** dock tab. Select a cell from 0–255 to inspect its real data. The AREA dock also offers five terrain preview modes:
 
 | Preview | Meaning |
 | --- | --- |

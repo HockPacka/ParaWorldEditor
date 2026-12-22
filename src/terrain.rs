@@ -22,8 +22,29 @@ pub(crate) fn live_mesh(area: &RawArea, preview: usize, layer: usize, grid: &Hei
     coords: Option<wildstar_formats::zone::ZoneTileCoords>, streaming: &crate::streaming::WorldStreaming,
     edit: &crate::terrain_edit::TerrainEdit) -> Result<(Mesh, Vec3), String> {
     let mut border = HeightBorder::read(area);
-    if let Some(c) = coords {
-        border.update(|dx, dz, index| {
+    if let Some(c) = coords { border.follow(c, streaming, edit); }
+    mesh_with_border(area, preview, layer, grid, border)
+}
+
+/// Whether the ground beside a tile no longer is what its file says.
+pub(crate) fn border_moved(area: &RawArea, coords: wildstar_formats::zone::ZoneTileCoords,
+    streaming: &crate::streaming::WorldStreaming, edit: &crate::terrain_edit::TerrainEdit) -> bool {
+    let old = HeightBorder::read(area);
+    let mut new = HeightBorder::read(area);
+    new.follow(coords, streaming, edit);
+    let moved = |a: &[Option<f32>; 257], b: &[Option<f32>; 257]| a.iter().zip(b).any(|(a, b)| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() > 0.05,
+        (a, b) => a.is_some() != b.is_some(),
+    });
+    moved(&old.west, &new.west) || moved(&old.east, &new.east)
+        || moved(&old.north, &new.north) || moved(&old.south, &new.south)
+}
+
+impl HeightBorder {
+    /// Take the heights the neighbouring tiles have now.
+    fn follow(&mut self, c: wildstar_formats::zone::ZoneTileCoords, streaming: &crate::streaming::WorldStreaming,
+        edit: &crate::terrain_edit::TerrainEdit) {
+        self.update(|dx, dz, index| {
             let other = wildstar_formats::zone::ZoneTileCoords::new(
                 c.z.checked_add_signed(dz)?, c.x.checked_add_signed(dx)?);
             if Some(other) == streaming.bound_tile { return edit.vertex_height(index); }
@@ -34,7 +55,6 @@ pub(crate) fn live_mesh(area: &RawArea, preview: usize, layer: usize, grid: &Hei
             neighbour.present[index].then_some(neighbour.heights[index])
         });
     }
-    mesh_with_border(area, preview, layer, grid, border)
 }
 
 fn mesh_with_border(area: &RawArea, preview: usize, layer: usize, grid: &HeightGrid,

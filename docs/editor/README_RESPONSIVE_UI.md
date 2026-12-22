@@ -21,7 +21,7 @@ cd ParaWorldEditor
 cargo run -- "../WildStarModelStudio/demo/Hills.area"
 ```
 
-Über `File → Open AREA...` kann eine andere originale WildStar-`.area` geladen werden.
+Über `File → Open file...` kann eine andere originale WildStar-`.area` geladen werden.
 
 Die Eigenschaftenfenster sind weiterhin reine UI-Platzhalter; der 3D-Viewport und der Raw-AREA-Leser bleiben funktionsfähig. Die Höhe, Layer- und Zonen-IDs im AREA-Tab stammen direkt aus dem eingelesenen Rohformat. Es werden keine AREA-Dateien verändert.
 

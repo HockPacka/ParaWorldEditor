@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use wildstar_formats::area::{HeightGrid, RawArea, tile_heights};
 
+use crate::patch::{self, Patch, Touch};
 use crate::terrain_layers::{LayerStack, PathShape, quantize};
 use crate::terrain_tools::{self, ToolOptions};
 
@@ -16,7 +17,7 @@ const UNDO_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BrushMode { Raise, Smooth, Flatten, Noise, Clone, Stamp, Terrace, Erode, Rain,
-    Sharpen, Pinch, Smudge, Plane }
+    Sharpen, Pinch, Smudge, Plane, Strata }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StampShape { #[default] Dome, Plateau, Ridge, Crater, Mountain, Cliff, Range, Image }
@@ -48,6 +49,9 @@ pub struct TerrainEdit {
     /// Where the running stroke may act, see `shaping::Masks`.
     pub mask: Option<std::sync::Arc<Vec<f32>>>,
     texture_masked: bool,
+    curve_masked: bool,
+    /// Steepest slope the last stroke was held to.
+    pub stroke_slope: Option<f32>,
     /// Ground height where the stroke began.
     start_height: f32,
     /// Strongest influence each point got in this stroke.
@@ -63,6 +67,9 @@ pub struct TerrainEdit {
     pub pushes: u64,
     redo: Vec<Step>,
     pub layers: LayerStack,
+    /// The zone layer the brushes write to, on every tile; `None` is the active
+    /// layer of each tile.
+    pub zone_target: Option<crate::zone_layers::ZoneLayer>,
     before_layers: LayerStack,
     /// Changed since the side file was written.
     layers_dirty: bool,
@@ -76,6 +83,8 @@ pub struct TerrainEdit {
     followed_heights: Vec<f32>,
     followed_revision: u64,
     pub options: ToolOptions,
+    /// Changes with every dab of rain.
+    seed: u64,
 }
 
 impl TerrainEdit {
@@ -97,6 +106,7 @@ impl TerrainEdit {
         *self = Self {
             options: std::mem::take(&mut self.options),
             stash: std::mem::take(&mut self.stash),
+            zone_target: self.zone_target.take(),
             source: Some(source.to_owned()), origin,
             heights: grid.heights.clone(),
             baseline: grid.heights.clone(),
@@ -213,12 +223,34 @@ impl TerrainEdit {
         if new_step { self.push_undo(step); } else { self.note_changes(&step.0); }
         self.revision = self.revision.wrapping_add(1);
     }
-    /// Keep the ground as it is and drop all layers.
+    /// Point the brushes at the chosen layer of this tile.
+    fn aim(&mut self) {
+        match &self.zone_target {
+            Some(layer) => self.layers.choose_zone(layer, &self.heights),
+            None if self.layers.active > self.layers.own_count() => self.layers.active = 0,
+            None => {}
+        }
+    }
+    /// Why the chosen layer takes no brush strokes, if it does not.
+    pub fn blocked(&self) -> Option<&'static str> {
+        match &self.zone_target {
+            Some(layer) => layer.blocked(),
+            None if self.layers.active > self.layers.own_count() => None,
+            None => self.layers.blocked(),
+        }
+    }
+    /// Whether a tile has layers in this session or in a side file.
+    pub fn may_have_layers(&self, source: &Path) -> bool {
+        self.stash.contains_key(source) || layer_file(source).exists()
+            || crate::debug_client::folder().zip(source.parent().and_then(Path::file_name)).zip(source.file_name())
+                .is_some_and(|((game, map), name)| layer_file(&game.join("Map").join(map).join(name)).exists())
+    }
+    /// Keep the ground as it is and drop the layers of this tile.
     pub fn flatten_layers(&mut self) {
         if self.layers.is_empty() { return; }
         self.end_stroke();
         let step = (self.heights.clone(), self.layers.clone());
-        self.layers = LayerStack::default();
+        self.layers.flatten_own();
         self.layers_dirty = true;
         self.push_undo(step);
     }
@@ -364,17 +396,6 @@ impl TerrainEdit {
     }
 }
 
-/// Move towards `goal`. In the core of the brush every step is at least one
-/// height unit, or rounding would leave the ground just short of the goal.
-fn approach(old: f32, goal: f32, share: f32, influence: f32) -> f32 {
-    let step = (goal - old) * share;
-    if influence > 0.99 && share > 0.0 && step.abs() < 0.125 {
-        old + (goal - old).clamp(-0.125, 0.125)
-    } else {
-        old + step
-    }
-}
-
 pub fn surface_height_from(heights: &[f32], present: &[bool], origin: Vec2, world: Vec2) -> Option<f32> {
     if heights.len() != GRID * GRID || present.len() != GRID * GRID {
         return None;
@@ -484,6 +505,7 @@ impl TerrainEdit {
     pub(crate) fn lend(&mut self, other: &mut TerrainEdit, source: &Path, grid: &HeightGrid, origin: Vec2) {
         other.options = self.options.clone();
         other.stamp_shape = self.stamp_shape;
+        other.zone_target.clone_from(&self.zone_target);
         if let Some(kept) = self.stash.remove(source) {
             other.stash.insert(source.to_owned(), kept);
         }
@@ -543,6 +565,7 @@ impl TerrainEdit {
 
     pub fn begin_stroke(&mut self, point: Vec2) {
         if !self.is_ready() || self.before_stroke.is_some() { return; }
+        self.aim();
         self.before_stroke = Some(self.heights.clone());
         self.before_layers = self.layers.clone();
         self.flatten_target = self.options.flatten_height.or_else(|| self.height_bilinear(point));
@@ -560,6 +583,48 @@ impl TerrainEdit {
         }
         self.mask = self.options.masks.grid(&self.heights, self.origin).map(std::sync::Arc::new);
         self.texture_masked = false;
+        self.curve_masked = false;
+        self.stroke_slope = None;
+    }
+
+    /// The running stroke still needs `mask_curve`.
+    pub fn wants_curve(&self) -> bool {
+        self.stroking() && !self.curve_masked && self.options.masks.curve != crate::shaping::Curve::Any
+    }
+
+    /// Limit the running stroke to edges or hollows, seen with the ground around the tile.
+    pub fn mask_curve(&mut self, ground: &Patch) {
+        if !self.wants_curve() { return; }
+        self.curve_masked = true;
+        let Some(mask) = self.mask.as_mut() else { return };
+        self.options.masks.with_curve(&mut std::sync::Arc::make_mut(mask)[..], self.origin, ground);
+    }
+
+    /// A patch for this tile and `margin` points around it, filled as far as this tile goes.
+    pub fn patch_with(&self, margin: i32) -> Patch {
+        let (x, z) = self.corner();
+        let mut patch = Patch::new((x - margin, z - margin), GRID + 2 * margin as usize);
+        self.read_patch(&mut patch);
+        patch
+    }
+
+    /// Heights and layers as they are.
+    pub(crate) fn snapshot(&self) -> Step { (self.heights.clone(), self.layers.clone()) }
+
+    /// The step the next undo takes back.
+    pub(crate) fn last_step(&self) -> Option<&Step> { self.undo.last() }
+
+    /// Replace the last stroke, which began at `before`, with one that ends at
+    /// `heights`. The undo step stays the same.
+    pub(crate) fn redo_stroke(&mut self, before: &Step, heights: &[f32]) {
+        self.end_stroke();
+        let active = self.layers.active;
+        self.layers_dirty |= !self.layers.is_empty();
+        self.layers = before.1.clone();
+        self.heights.copy_from_slice(heights);
+        self.absorb(&before.0);
+        self.layers.active = active;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Limit the running stroke to a texture, once the painting is at hand.
@@ -685,50 +750,38 @@ impl TerrainEdit {
             .filter(|&i| self.present[i]).collect()
     }
 
-    /// A passing tile of 512 m around `centre` holding the loaded `points`, so
-    /// a brush that looks at neighbours does not stop at tile borders.
-    pub fn window(&self, centre: Vec2, points: &std::collections::HashMap<Key, (f32, f32)>) -> TerrainEdit {
-        let mut window = TerrainEdit { options: self.options.clone(), ..Default::default() };
-        // Masks and texture rules belong to the real tiles.
-        window.options.masks = Default::default();
-        window.options.follow_rules = None;
-        let mut grid = HeightGrid { heights: vec![0.0; GRID * GRID], present: vec![false; GRID * GRID],
-            cells: 256, min: 0.0, max: 0.0 };
-        for i in 0..GRID * GRID {
-            let at = centre - Vec2::splat(256.0) + Vec2::new((i % GRID) as f32, (i / GRID) as f32) * 2.0;
-            if let Some(&(height, _)) = points.get(&area_ops::key(at)) {
-                grid.heights[i] = height;
-                grid.present[i] = true;
-            }
-        }
-        window.load_from_grid(Path::new("brush-window"), &grid, centre);
-        // Rain falls differently with every change.
-        window.revision = self.revision;
-        window
-    }
+    /// The point of this tile that comes first, as a world key.
+    fn corner(&self) -> Key { area_ops::key(self.origin - Vec2::splat(256.0)) }
 
-    /// Height now and before the running stroke for every point in a range.
-    pub fn read_stroke(&self, (low, high): (Key, Key), out: &mut std::collections::HashMap<Key, (f32, f32)>) {
+    /// Fill the points of a patch that lie on this tile.
+    pub fn read_patch(&self, patch: &mut Patch) {
         if !self.is_ready() { return; }
-        for i in self.indices(low, high) {
-            let base = self.before_stroke.as_ref().map_or(self.heights[i], |b| b[i]);
-            out.entry(area_ops::key(self.world_of(i))).or_insert((self.heights[i], base));
+        let mut found = Vec::new();
+        patch.overlap(self.corner(), GRID, |here, i| if self.present[i] { found.push((here, i)); });
+        for (here, i) in found {
+            patch.put(here, self.heights[i], self.before_stroke.as_ref().map_or(self.heights[i], |b| b[i]),
+                self.rest.get(i).copied().unwrap_or(0.0), self.mask.as_ref().map_or(1.0, |m| m[i]));
         }
     }
 
-    /// Correct points of the running stroke; a tile without one is left alone.
-    pub fn correct_stroke(&mut self, points: &Heights, masked: bool) -> bool {
+    /// Take what changed in a patch into the running stroke; a tile without
+    /// one is left alone.
+    pub fn write_patch(&mut self, patch: &Patch) -> bool {
         if !self.is_ready() || self.before_stroke.is_none() { return false; }
-        let Some((low, high)) = area_ops::bounds(points.keys()) else { return false };
-        let previous = self.heights.clone();
-        for i in self.indices(low, high) {
-            if let Some(&height) = points.get(&area_ops::key(self.world_of(i))) {
-                let share = self.mask.as_ref().filter(|_| masked).map_or(1.0, |m| m[i]);
-                self.heights[i] = quantize(previous[i] + (height - previous[i]) * share);
+        let previous = (!self.layers.is_empty()).then(|| self.heights.clone());
+        let mut modified = false;
+        let corner = self.corner();
+        patch.overlap(corner, GRID, |here, i| {
+            if !self.present[i] || patch.was[here].is_nan() { return; }
+            self.rest[i] = patch.rest[here];
+            if patch.now[here] != patch.was[here] {
+                let height = quantize(patch.now[here]);
+                modified |= height != self.heights[i];
+                self.heights[i] = height;
             }
-        }
-        if self.heights == previous { return false; }
-        self.absorb(&previous);
+        });
+        if !modified { return false; }
+        if let Some(previous) = previous { self.absorb(&previous); }
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -743,6 +796,20 @@ impl TerrainEdit {
     pub fn brush_ext(&mut self, point: Vec2, radius: f32, strength: f32,
         hardness: f32, falloff: f32, dt: f32, mode: BrushMode,
         shape_mode: usize, restricted_cell: Option<usize>, custom_tip: bool) -> bool {
+        if patch::looks_around(mode) {
+            // One tile on its own; `WorldStreaming::brush_across` does it for all.
+            let mut own = Patch::new(self.corner(), GRID);
+            self.read_patch(&mut own);
+            if let Some(cell) = restricted_cell {
+                for (i, mask) in own.mask.iter_mut().enumerate() {
+                    if ((i / GRID).min(255) / 16) * 16 + (i % GRID).min(255) / 16 != cell { *mask = 0.0; }
+                }
+            }
+            self.seed = self.seed.wrapping_add(1);
+            own.apply(&Touch { at: point, radius, strength, hardness, falloff, dt, mode, shape: shape_mode,
+                tip: custom_tip }, &self.options, self.seed);
+            return self.write_patch(&own);
+        }
         let Some(previous) = self.mask.is_some().then(|| self.heights.clone()) else {
             return self.dab(point, radius, strength, hardness, falloff, dt, mode, shape_mode,
                 restricted_cell, custom_tip);
@@ -753,8 +820,7 @@ impl TerrainEdit {
             self.apply_mask(&previous, false);
         }
         let modified = self.heights != previous;
-        // Rain needs a new revision every frame to fall differently.
-        if !modified && mode != BrushMode::Rain { self.revision = revision; }
+        if !modified { self.revision = revision; }
         modified
     }
 
@@ -771,21 +837,10 @@ impl TerrainEdit {
         let z0 = ((cz-radius_grid).floor() as isize).max(0) as usize;
         let z1 = ((cz+radius_grid).ceil() as isize).min(256) as usize;
         if cx+radius_grid < 0.0 || cz+radius_grid < 0.0 || x0 > x1 || z0 > z1 { return false; }
-        if mode == BrushMode::Rain {
-            return self.rain(Vec2::new(cx, cz), radius_grid, (x0, x1, z0, z1), strength * dt, hardness, falloff,
-                shape_mode, restricted_cell, custom_tip);
-        }
-        if mode == BrushMode::Erode {
-            return self.erode(cx, cz, radius_grid, (x0, x1, z0, z1), strength, hardness, falloff,
-                shape_mode, restricted_cell, custom_tip);
-        }
-        let source = matches!(mode, BrushMode::Smooth | BrushMode::Sharpen | BrushMode::Pinch | BrushMode::Smudge)
-            .then(|| self.heights.clone());
-        let (smudge, plane) = (self.options.smudge, self.options.plane);
-        let reach = self.options.smooth_reach.clamp(1, 3);
+        let plane = self.options.plane;
         let (step, mix) = (self.options.terrace_step.max(0.25), self.options.terrace_mix.clamp(0.0, 1.0));
         let (noise_kind, noise_size) = (self.options.noise_kind, self.options.noise_size);
-        let stroke_base = self.before_stroke.clone();
+        let stroke_base = self.before_stroke.take();
         let stamp_shape = self.stamp_shape;
         let clone_off = self.clone_offset.unwrap_or(Vec2::ZERO);
         let flatten_target = self.flatten_target;
@@ -832,27 +887,7 @@ impl TerrainEdit {
                     }
                     BrushMode::Raise => old + strength.signum()*amount*4.0,
                     BrushMode::Flatten => {
-                        approach(old, flatten_target.unwrap_or(old), amount.clamp(0.0, 1.0), influence)
-                    }
-                    BrushMode::Smooth => {
-                        let src = source.as_ref().unwrap();
-                        let mut sum = 0.0;
-                        let mut count = 0.0;
-                        for nz in z.saturating_sub(reach)..=(z+reach).min(256) {
-                            for nx in x.saturating_sub(reach)..=(x+reach).min(256) {
-                                let ni=nz*GRID+nx;
-                                if !self.present[ni] { continue; }
-                                let weight = self.options.smooth_limit.map_or(1.0, |limit| {
-                                    let delta = (src[ni] - old) / limit.max(0.125);
-                                    (1.0 - delta * delta).max(0.0).powi(2)
-                                });
-                                sum += src[ni] * weight;
-                                count += weight;
-                            }
-                        }
-                        if count > 0.0 {
-                            old + (sum/count-old)*amount.clamp(0.0,1.0)
-                        } else { old }
+                        old + (flatten_target.unwrap_or(old) - old) * patch::share(amount)
                     }
                     BrushMode::Noise => {
                         let at = self.origin - Vec2::splat(256.0) + Vec2::new(x as f32, z as f32) * 2.0;
@@ -863,9 +898,10 @@ impl TerrainEdit {
                         let origin = self.options.terrace_origin;
                         let stepped = origin + ((base_h - origin) / step).floor() * step;
                         let goal = base_h + (stepped - base_h) * mix;
-                        approach(old, goal, (amount * 4.0).clamp(0.0, 1.0), influence)
+                        old + (goal - old) * patch::share(amount * 4.0)
                     }
-                    BrushMode::Erode | BrushMode::Rain => old,
+                    BrushMode::Smooth | BrushMode::Sharpen | BrushMode::Pinch | BrushMode::Smudge
+                    | BrushMode::Erode | BrushMode::Rain | BrushMode::Strata => old,
                     BrushMode::Clone => {
                         let wx = self.origin.x - 256.0 + x as f32 * 2.0;
                         let wz = self.origin.y - 256.0 + z as f32 * 2.0;
@@ -873,43 +909,14 @@ impl TerrainEdit {
                         let target_h = stroke_base.as_ref()
                             .and_then(|base| self.height_bilinear_from(base, sample_pos))
                             .unwrap_or(old);
-                        old + (target_h - old) * (amount * 2.5).clamp(0.0, 1.0)
-                    }
-                    BrushMode::Sharpen => {
-                        let src = source.as_ref().unwrap();
-                        let (mut sum, mut count) = (0.0, 0.0);
-                        for nz in z.saturating_sub(2)..=(z+2).min(256) {
-                            for nx in x.saturating_sub(2)..=(x+2).min(256) {
-                                let ni=nz*GRID+nx;
-                                if self.present[ni] { sum+=src[ni]; count+=1.0; }
-                            }
-                        }
-                        // Heights step by 1/8 m, so a gentle change would round away.
-                        old + (old - sum/count)*(amount*8.0).min(1.0)
-                    }
-                    BrushMode::Pinch => {
-                        // Heights from further out move inwards; Ctrl pushes them apart.
-                        let wx = self.origin.x - 256.0 + x as f32 * 2.0;
-                        let wz = self.origin.y - 256.0 + z as f32 * 2.0;
-                        let pull = Vec2::new(dx, dz) * 2.0 * strength.signum() * (amount * 1.5).min(0.5);
-                        source.as_ref()
-                            .and_then(|src| self.height_bilinear_from(src, Vec2::new(wx, wz) + pull))
-                            .unwrap_or(old)
-                    }
-                    BrushMode::Smudge => {
-                        let wx = self.origin.x - 256.0 + x as f32 * 2.0;
-                        let wz = self.origin.y - 256.0 + z as f32 * 2.0;
-                        let back = smudge * influence * strength.abs().min(1.0);
-                        source.as_ref()
-                            .and_then(|src| self.height_bilinear_from(src, Vec2::new(wx, wz) - back))
-                            .unwrap_or(old)
+                        old + (target_h - old) * patch::share(amount * 2.5)
                     }
                     BrushMode::Plane => {
                         let [Some(a), Some(b)] = plane else { continue };
                         let at = self.origin - Vec2::splat(256.0) + Vec2::new(x as f32, z as f32) * 2.0;
                         let along = Vec2::new(b.x - a.x, b.z - a.z);
                         let t = (at - Vec2::new(a.x, a.z)).dot(along) / along.length_squared().max(0.01);
-                        approach(old, a.y + (b.y - a.y) * t, amount.clamp(0.0, 1.0), influence)
+                        old + (a.y + (b.y - a.y) * t - old) * patch::share(amount)
                     }
                     BrushMode::Stamp => {
                         let local = Vec2::new(dx, dz) / radius_grid;
@@ -932,64 +939,10 @@ impl TerrainEdit {
                 }
             }
         }
+        self.before_stroke = stroke_base;
         if let Some(previous) = previous { self.absorb(&previous); }
         if modified { self.revision = self.revision.wrapping_add(1); }
         modified
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rain(&mut self, centre: Vec2, radius: f32, bounds: (usize, usize, usize, usize), amount: f32,
-        hardness: f32, falloff: f32, shape_mode: usize, restricted_cell: Option<usize>, custom_tip: bool) -> bool {
-        let (x0, x1, z0, z1) = bounds;
-        let mut mask = vec![0.0_f32; GRID * GRID];
-        for z in z0..=z1 {
-            for x in x0..=x1 {
-                let i = z * GRID + x;
-                let cell = (z.min(255) / 16) * 16 + (x.min(255) / 16);
-                if !self.present[i] || restricted_cell.is_some_and(|c| c != cell) { continue; }
-                let (dx, dz) = (x as f32 - centre.x, z as f32 - centre.y);
-                let d = if shape_mode == 1 { dx.abs().max(dz.abs()) } else { Vec2::new(dx, dz).length() };
-                if d >= radius { continue; }
-                mask[i] = if shape_mode == 2 { 1.0 } else {
-                    crate::brush_profile::influence(d, radius, hardness, falloff)
-                };
-                if custom_tip {
-                    mask[i] *= crate::brush_profile::sample_tip_uv(dx / radius * 0.5 + 0.5, dz / radius * 0.5 + 0.5);
-                }
-            }
-        }
-        let drops = ((radius * radius * amount.abs() * 2.0) as usize).clamp(2, 300);
-        let before = self.heights.clone();
-        terrain_tools::rain(&mut self.heights, GRID, &mask, centre, radius, drops, self.revision);
-        self.round_changes(&before);
-        self.absorb(&before);
-        // The next frame must rain differently even if this one changed nothing.
-        self.revision = self.revision.wrapping_add(1);
-        self.heights != before
-    }
-
-    fn round_changes(&mut self, before: &[f32]) {
-        for ((height, rest), old) in self.heights.iter_mut().zip(&mut self.rest).zip(before) {
-            if height != old {
-                let value = *height + *rest;
-                *height = quantize(value);
-                *rest = (value - *height).clamp(-0.0625, 0.0625);
-            }
-        }
-    }
-
-    /// Keep the rounding rest of a passing window from frame to frame.
-    pub fn load_rest(&mut self, from: &std::collections::HashMap<Key, f32>) {
-        for i in 0..self.rest.len() {
-            if self.present[i] {
-                self.rest[i] = from.get(&area_ops::key(self.world_of(i))).copied().unwrap_or(0.0);
-            }
-        }
-    }
-    pub fn save_rest(&self, to: &mut std::collections::HashMap<Key, f32>) {
-        for (i, &rest) in self.rest.iter().enumerate() {
-            if self.present[i] && rest != 0.0 { to.insert(area_ops::key(self.world_of(i)), rest); }
-        }
     }
 
     /// Level the ground into a flat pad of `radius` with a slope of `skirt`
@@ -1035,39 +988,6 @@ impl TerrainEdit {
         changed
     }
 
-    fn erode(&mut self, cx: f32, cz: f32, radius: f32, bounds: (usize, usize, usize, usize),
-        strength: f32, hardness: f32, falloff: f32, shape_mode: usize,
-        restricted_cell: Option<usize>, custom_tip: bool) -> bool {
-        let (x0, x1, z0, z1) = bounds;
-        let mut mask = Vec::new();
-        for z in z0..=z1 {
-            for x in x0..=x1 {
-                let i = z * GRID + x;
-                let cell = (z.min(255) / 16) * 16 + (x.min(255) / 16);
-                if !self.present[i] || restricted_cell.is_some_and(|c| c != cell) { continue; }
-                let (dx, dz) = (x as f32 - cx, z as f32 - cz);
-                let d = if shape_mode == 1 { dx.abs().max(dz.abs()) } else { Vec2::new(dx, dz).length() };
-                if d >= radius { continue; }
-                let mut influence = if shape_mode == 2 { 1.0 } else {
-                    crate::brush_profile::influence(d, radius, hardness, falloff)
-                };
-                if custom_tip {
-                    influence *= crate::brush_profile::sample_tip_uv(dx / radius * 0.5 + 0.5, dz / radius * 0.5 + 0.5);
-                }
-                mask.push((i, influence * strength.abs().min(1.0)));
-            }
-        }
-        let before = self.heights.clone();
-        for _ in 0..4 {
-            terrain_tools::erode(&mut self.heights, &self.present, GRID, 2.0, self.options.talus, &mask);
-        }
-        self.round_changes(&before);
-        self.absorb(&before);
-        let modified = self.heights != before;
-        if modified { self.revision = self.revision.wrapping_add(1); }
-        modified
-    }
-
     /// Press the ground onto the path spline, as one undo step.
     /// Give the active path layer the points and settings of the path tool.
     pub fn update_path_layer(&mut self) {
@@ -1079,6 +999,7 @@ impl TerrainEdit {
     /// Choose the layer the brushes write to; a path layer also fills the path tool.
     pub fn select_layer(&mut self, active: usize) {
         self.end_stroke();
+        self.zone_target = None;
         self.layers.active = active.min(self.layers.layers.len());
         if let Some(shape) = self.layers.active_path().cloned() {
             shape.load_into(&mut self.options);
@@ -1089,6 +1010,7 @@ impl TerrainEdit {
     pub fn add_path_layer(&mut self) {
         if !self.is_ready() || self.options.path.len() < 2 { return; }
         let shape = PathShape::of(&self.options);
+        self.zone_target = None;
         self.change_layers(true, |stack, heights, origin| stack.add_path(heights, shape, origin));
     }
 
@@ -1096,6 +1018,7 @@ impl TerrainEdit {
     pub fn apply_path(&mut self, samples: &[Vec3]) -> bool {
         if !self.is_ready() || samples.len() < 2 { return false; }
         self.end_stroke();
+        self.aim();
         let before = self.heights.clone();
         let o = &self.options;
         let widths = terrain_tools::sample_widths(&o.path, &o.path_widths, o.path_width, samples.len());
@@ -1173,14 +1096,14 @@ mod tests {
         edit.options.smooth_reach = 3;
         edit.options.smooth_limit = Some(3.0);
         edit.begin_stroke(Vec2::ZERO);
-        edit.brush(Vec2::ZERO, 20.0, 10.0, 1.0, 0.0, 0.1, BrushMode::Smooth);
+        for _ in 0..8 { edit.brush(Vec2::ZERO, 20.0, 10.0, 1.0, 0.0, 0.1, BrushMode::Smooth); }
         edit.end_stroke();
         assert_eq!(edit.heights[centre + 1], 30.0);
         assert_eq!(edit.heights[centre], 5.0);
         edit.options.terrace_origin = 2.0;
         edit.options.terrace_mix = 1.0;
         edit.begin_stroke(Vec2::ZERO);
-        edit.brush(Vec2::ZERO, 20.0, 10.0, 1.0, 0.0, 0.1, BrushMode::Terrace);
+        for _ in 0..8 { edit.brush(Vec2::ZERO, 20.0, 10.0, 1.0, 0.0, 0.1, BrushMode::Terrace); }
         edit.end_stroke();
         assert_eq!(edit.heights[centre], 2.0);
         assert!(edit.undo());
@@ -1201,7 +1124,7 @@ mod tests {
 
         edit.options.flatten_height = Some(12.0);
         edit.begin_stroke(Vec2::ZERO);
-        for _ in 0..20 { edit.brush(Vec2::ZERO, 20.0, 2.0, 1.0, 0.0, 0.1, BrushMode::Flatten); }
+        for _ in 0..40 { edit.brush(Vec2::ZERO, 20.0, 2.0, 1.0, 0.0, 0.1, BrushMode::Flatten); }
         edit.end_stroke();
         assert_eq!(edit.surface_height(Vec2::ZERO), Some(12.0));
 

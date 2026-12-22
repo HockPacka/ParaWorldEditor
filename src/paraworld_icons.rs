@@ -222,12 +222,25 @@ pub fn paint(ui:&Ui,name:&str,rect:Rect) {
 /// Click target covers the whole row, including its icon; unlike putting
 /// an icon next to ui.button this preserves mouse/keyboard menu behavior.
 pub fn menu_item(ui:&mut Ui,label:&str)->egui::Response {
-    let response=ui.button(format!("     {label}"));
+    let shortcut=match label {"Undo"=>"Ctrl+Z","Redo"=>"Ctrl+Y",_=>""};
+    menu_row(ui,label,label,shortcut,true)
+}
+/// `label` moved right by the room the icons take, so all rows of a menu line up.
+pub fn menu_pad(ui:&Ui,label:&str)->String {
+    let font=egui::TextStyle::Button.resolve(ui.style());
+    let space=ui.fonts_mut(|f|f.glyph_width(&font,' ')).max(1.0);
+    format!("{}{label}"," ".repeat((22.0/space).ceil() as usize))
+}
+/// A menu row with the icon of the command `icon`, if it has one, and its keys on the right.
+pub fn menu_row(ui:&mut Ui,icon:&str,label:&str,shortcut:&str,enabled:bool)->egui::Response {
+    let mut button=egui::Button::new(menu_pad(ui,label));
+    if !shortcut.is_empty() {button=button.shortcut_text(shortcut);}
+    let response=ui.add_enabled(enabled,button);
     let icon_rect=Rect::from_min_size(
         response.rect.left_top()+egui::vec2(4.0,(response.rect.height()-16.0)*0.5),
         egui::vec2(16.0,16.0),
     );
-    paint(ui,label,icon_rect);
+    paint(ui,icon,icon_rect);
     response
 }
 /// The painted tool icons: `assets/Icons/ParaWorldIcons.png`, a grid of

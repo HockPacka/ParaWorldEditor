@@ -12,6 +12,10 @@ half = "2.7.1"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "tga", "dds", "hdr", "ico", "pnm", "ff"] }
 wildstar_formats = { path = "crates/wildstar_formats" }
 rfd = "0.17.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+# The world database of a NexusForever server, without any installed database program.
+mysql = { version = "26.0.1", default-features = false, features = ["minimal-rust"] }
 # Only for the window icon; the version Bevy already uses.
 winit = { version = "0.30", default-features = false }
 

@@ -170,7 +170,10 @@ pub struct TerrainPaint {
     pub colors_revision: u64,
     pub gpu_weights_revision: u64,
     pub gpu_colors_revision: u64,
+    /// The cells have other textures than the tile draws.
     pub rebuild_pending: bool,
+    /// The map's own materials were edited.
+    pub reload_materials: bool,
     pub selected_id: Option<u32>,
     /// The texture "Replace" takes away.
     pub replace_from: Option<u32>,
@@ -190,6 +193,8 @@ pub struct TerrainPaint {
     library_root: String,
     pub library: Vec<WorldLayer>,
     previews: HashMap<u32, egui::TextureHandle>,
+    /// The interface pass that last read a preview image.
+    preview_pass: u64,
 }
 impl TerrainPaint {
     pub fn reset(&mut self) {
@@ -661,6 +666,29 @@ impl TerrainPaint {
     }
     /// Ensures `cell` has `id` in one of its 4 WorldLayer slots so brush strokes can
     /// cross 32 m cell boundaries seamlessly without hitting an artificial wall.
+    /// What `build_native_bytes` needs, to write the painting on another thread.
+    pub fn export_copy(&self) -> Self {
+        Self {
+            origin: self.origin,
+            weights: self.weights.clone(), baseline: self.baseline.clone(),
+            slots: self.slots.clone(), baseline_slots: self.baseline_slots.clone(),
+            colors: self.colors.clone(), baseline_colors: self.baseline_colors.clone(),
+            present: self.present.clone(), color_present: self.color_present.clone(),
+            weight_edges: self.weight_edges.clone(), color_edges: self.color_edges.clone(),
+            ..Self::default()
+        }
+    }
+    /// Sum of the weights of each slot, by cell.
+    pub fn slot_totals(&self) -> Vec<[u32; 4]> {
+        let mut totals = vec![[0; 4]; self.slots.len()];
+        for (i, row) in self.weights.chunks_exact(CELL_SIDE * 4).enumerate() {
+            let total = &mut totals[i / 16 / CELL_SIDE * 16 + i % 16];
+            for texel in row.chunks_exact(4) {
+                for s in 0..4 { total[s] += u32::from(texel[s]); }
+            }
+        }
+        totals
+    }
     /// An unassigned slot of the cell, or one no texel of the cell shows.
     fn free_slot(&self, cell: usize) -> Option<usize> {
         let mut peak = [0u8; 4];
@@ -907,13 +935,18 @@ impl TerrainPaint {
     /// Where the cell already shows `to`, the weights of `from` join it.
     /// Returns how many cells changed.
     pub fn replace_texture(&mut self, from: u32, to: u32, only: Option<usize>) -> Result<usize, String> {
+        if !self.library.iter().any(|l| l.id == to) { return Err("WorldLayer ID not found in the indexed client".into()); }
+        self.replace_texture_in(from, to, &|cell| only.is_none_or(|o| o == cell))
+    }
+
+    /// The same in the cells `wanted` picks, as one undo step.
+    pub fn replace_texture_in(&mut self, from: u32, to: u32, wanted: &dyn Fn(usize) -> bool) -> Result<usize, String> {
         self.end();
         if !self.ready() { return Err("No terrain painting loaded.".into()); }
         if from == 0 || to == 0 || from == to { return Err("Choose two different textures.".into()); }
-        if !self.library.iter().any(|l| l.id == to) { return Err("WorldLayer ID not found in the indexed client".into()); }
         let previous = self.snapshot();
         let mut changed = 0;
-        for cell in self.cells_in(only) {
+        for cell in self.cells_in(None).into_iter().filter(|&c| wanted(c)) {
             let Some(s) = self.slots[cell].iter().position(|&v| v == from) else { continue };
             if let Some(t) = self.slots[cell].iter().position(|&v| v == to) {
                 for z in 0..CELL_SIDE {
@@ -1131,6 +1164,66 @@ impl TerrainPaint {
         let full = self.full_cells.len();
         self.end();
         (changed, full)
+    }
+
+    /// Take `id` away where `strength` asks for it; the other textures of the place
+    /// fill the gap. Ground that shows nothing else stays. Part of a stroke.
+    pub fn fade_where(&mut self, id: u32, strength: &dyn Fn(Vec2) -> f32) -> bool {
+        if !self.ready() || id == 0 { return false; }
+        self.begin();
+        let start = self.origin - Vec2::splat(256.0);
+        let mut changed = false;
+        for cell in self.cells_in(None) {
+            let Some(slot) = self.slots[cell].iter().position(|&v| v == id) else { continue };
+            for z in cell / 16 * CELL_SIDE..(cell / 16 + 1) * CELL_SIDE {
+                for x in cell % 16 * CELL_SIDE..(cell % 16 + 1) * CELL_SIDE {
+                    let off = (z * MAP_SIDE + x) * 4;
+                    let now: [u8; 4] = std::array::from_fn(|i| self.weights[off + i]);
+                    if now[slot] == 0 || (0..4).all(|i| i == slot || now[i] == 0) { continue; }
+                    let share = strength(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5).clamp(0.0, 1.0);
+                    let goal = (f32::from(now[slot]) * (1.0 - share)).round() as u8;
+                    if goal == now[slot] { continue; }
+                    self.weights[off..off + 4].copy_from_slice(&normalize_channel(now, slot, goal));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.weights_revision = self.weights_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Change the ground colour: `source` gives the colour aimed at, from the one
+    /// now, and how far to go. Part of a stroke.
+    pub fn color_where(&mut self, (low, high): (Vec2, Vec2),
+        source: &dyn Fn(Vec2, [u8; 3]) -> ([u8; 3], f32)) -> bool {
+        if !self.colors_ready() { return false; }
+        self.begin();
+        let start = self.origin - Vec2::splat(256.0);
+        let clamp = |v: f32| (v * 2.0).clamp(0.0, MAP_SIDE as f32) as usize;
+        let mut changed = false;
+        for z in clamp(low.y - start.y)..clamp(high.y - start.y + 0.5) {
+            for x in clamp(low.x - start.x)..clamp(high.x - start.x + 0.5) {
+                let cell = z / CELL_SIDE * 16 + x / CELL_SIDE;
+                if !self.present[cell] || !self.color_present[cell] { continue; }
+                let off = (z * MAP_SIDE + x) * 4;
+                let now: [u8; 3] = std::array::from_fn(|i| self.colors[off + i]);
+                let (goal, share) = source(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5, now);
+                if share <= 0.0 { continue; }
+                for i in 0..3 {
+                    let next = (f32::from(now[i]) + (f32::from(goal[i]) - f32::from(now[i])) * share.min(1.0)).round() as u8;
+                    changed |= next != now[i];
+                    self.colors[off + i] = next;
+                }
+            }
+        }
+        if changed {
+            self.colors_revision = self.colors_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 
     /// Replace the textures of the whole tile by height and slope, as one undo step.
@@ -1717,10 +1810,12 @@ pixel ({x},{z}), layer {channel}"
         }
         area
     }
+    /// Read the material list again at the next use (the open map's materials changed).
+    pub fn reload_library(&mut self){ self.library_root.clear(); }
     pub fn ensure_library(&mut self,client:&ClientFiles){
         if self.library_root==client.root_text || !client.ready(){return;}
         self.library_root=client.root_text.clone();
-        self.library=client.index.as_ref().and_then(|index|
+        self.library=client.index.as_deref().and_then(|index|
             terrain_material::decode_layers(index).ok())
             .map(|table|{
                 let mut values:Vec<WorldLayer>=table.into_values().collect();
@@ -1731,10 +1826,18 @@ pixel ({x},{z}), layer {channel}"
     }
     pub fn thumb(&mut self,ui:&egui::Ui,client:&ClientFiles,id:u32,path:&str)->Option<egui::TextureHandle>{
         if let Some(handle)=self.previews.get(&id){return Some(handle.clone());}
-        let index=client.index.as_ref()?;
-        let asset=index.resolve(path)?;
-        let bytes=std::fs::read(&asset.path).ok()?;
-        let decoded=decode_tex(&bytes,128).ok()?;
+        let index=client.index.as_deref()?;
+        // One file per frame: a page of new textures must not stop the picture.
+        let pass=ui.ctx().cumulative_pass_nr();
+        if self.preview_pass==pass { ui.ctx().request_repaint(); return None; }
+        self.preview_pass=pass;
+        let decoded=if crate::own_materials::is_own(path) {
+            crate::own_materials::load_colour(path,128).ok()?
+        } else {
+            let asset=index.resolve(path)?;
+            let bytes=std::fs::read(&asset.path).ok()?;
+            decode_tex(&bytes,128).ok()?
+        };
         let mut pixels=Vec::with_capacity(48*48*4);
         for y in 0..48{
             for x in 0..48{

@@ -31,6 +31,8 @@ pub struct History {
     seen: [u64; 6],
     done: Vec<Entry>,
     undone: Vec<Entry>,
+    /// Goes up with every step, undo and redo.
+    pub serial: u64,
 }
 
 impl History {
@@ -41,6 +43,7 @@ impl History {
             for _ in self.seen[i]..counts[i] {
                 self.done.push(Entry { kinds: vec![kind], label: label(kind) });
                 self.undone.clear();
+                self.serial += 1;
             }
             self.seen[i] = counts[i];
         }
@@ -82,6 +85,7 @@ impl History {
             let label = entry.label.clone();
             let done = !taken.is_empty();
             if done {
+                self.serial += 1;
                 to.push(Entry { kinds: taken, label: label.clone() });
             }
             if blocked {
@@ -114,8 +118,10 @@ mod tests {
         assert_eq!(history.step(false, &mut apply), "Undo: Objects");
         assert_eq!(history.step(false, &mut apply), "Undo: Height");
         assert_eq!(history.step(false, &mut apply), "Nothing to undo");
+        let serial = history.serial;
         assert_eq!(order, [Kind::Objects, Kind::Paint, Kind::Height]);
         assert_eq!(history.step(true, &mut |_| Outcome::Done), "Redo: Height");
+        assert_eq!(history.serial, serial + 1);
         // Steps filed together come back together, newest first.
         let mut history = History::default();
         history.observe_group([1, 1, 0, 2, 0, 0], "Paste");

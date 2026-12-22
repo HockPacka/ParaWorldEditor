@@ -25,6 +25,11 @@ pub struct ClutterPaint {
     pub revision:u64,
 }
 impl ClutterPaint {
+    /// The masks without their history, to write them on another thread.
+    pub fn export_copy(&self)->Self{
+        Self{source:self.source.clone(),origin:self.origin,blocks:self.blocks.clone(),
+            baseline:self.baseline.clone(),present:self.present.clone(),..Default::default()}
+    }
     pub fn load(&mut self,source:&Path,area:&RawArea,origin:Vec2){
         let mut result=Self{source:Some(source.to_path_buf()),origin,
             present:vec![false;256],revision:1,..Default::default()};

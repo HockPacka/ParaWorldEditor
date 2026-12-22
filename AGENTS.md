@@ -30,7 +30,7 @@ The full steps (installing Rust, every helper tool, the usual loop, pitfalls) ar
 
 ```text
 cargo build                       # first build is long (Bevy); dev profile is optimised on purpose
-cargo test                        # about 180 unit tests run without any game files; 18 more are #[ignore]d and need a client
+cargo test                        # more than 200 unit tests run without any game files; the #[ignore]d ones need a client
 cargo run -- --area <file.area>   # open one tile
 ```
 
@@ -59,10 +59,14 @@ Other switches: `PARAWORLD_CLUTTER_LOG=1` (per cell: which model was placed how 
 | `src/clutter*.rs` | Grass and small plants: placement (`clutter_field.rs` is the live path, `clutter_native.rs` the catalog and table edits), selector painting (`clutter_paint.rs`), wind, rebuild. |
 | `src/sky*.rs`, `water*`, `world_color.*` | Sky dome, clouds, fog, water, post processing. |
 | `src/prop*.rs`, `npc*.rs`, `zone_*.rs`, `collections.rs` | Objects, creatures, zone content and collections. |
+| `src/world_db.rs`, `bezgelor_npcs.rs` | Where NPCs are stored: the NexusForever world database, or Bezgelor's data folder. |
+| `src/shaping.rs`, `erosion.rs`, `ridge.rs`, `river_course.rs`, `points.rs`, `zone_layers.rs`, `patch.rs` | Sculpting: shaping tools, water erosion, ridges, rivers, pulling points, height layers of a zone, copied ground. |
+| `src/mcp.rs`, `mcp_tools*` | The built-in MCP server and its tools. Local connections only, off by default. |
+| `src/parat.rs`, `own_materials.rs`, `material_ui.rs` | `.ParaT` tiles and maps with their own textures (`tools/parat.py` converts). |
 | `src/streaming.rs`, `cross_tile.rs` | Loading many tiles; brushes that cross tile borders. |
 | `src/area_save.rs`, `area_ops.rs`, `autosave.rs`, `history.rs` | Saving, autosave, undo. |
 | `src/play.rs`, `debug_client.rs`, `setup.rs`, `client_data.rs` | Game folder, server folder, set-up checklist, Play button. They call the Python tools. |
-| `tools/` | `server_sync.py` (save, register the world, update the server, pack into the client), `ws_mods.py`, `register_world.py`, `bezgelor_sync.py`, `paraworld_setup.py`, `package_editor.py`, `area_reader.py` (reference reader), `tbl_dump.py`. |
+| `tools/` | `server_sync.py` (save, register the world, update the server, pack into the client), `ws_mods.py`, `register_world.py`, `bezgelor_sync.py`, `bezgelor_server.py`, `parat.py`, `paraworld_setup.py`, `package_editor.py`, `area_reader.py` (reference reader), `tbl_dump.py`. |
 | `docs/` | File format notes in our own words: `area_format.md`, `m3_*.md`, `i3_dgn_format.md`, `sky_*.md`; `bezgelor_einrichten.md` (German). `docs/editor/` has one note per editor feature. |
 
 ## How the data fits together (short)

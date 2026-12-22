@@ -17,6 +17,7 @@ use wildstar_formats::area::{AreaCell, HeightGrid, RawArea};
 use crate::client_data::ClientFiles;
 use crate::clutter::{next, sample_height};
 use crate::clutter_native::{blended_weights, Catalog};
+use crate::terrain_splat::SPLAT_CELL_SAMPLES;
 use crate::{ParaWorldState, LoadedArea, OrbitCamera};
 
 const CELL: f32 = 32.0;
@@ -98,6 +99,8 @@ pub struct ClutterField {
     /// Painted weights of the edited tile; the AREA copy still has the old ones.
     edited_paint: Option<Vec<u8>>,
     edited_revision: (u64, u64, u64),
+    /// Frames since the edited tile changed.
+    waited: u8,
     edited_source: Option<std::path::PathBuf>,
     /// Last write-back of neighbouring tiles that the plants have seen.
     seen_neighbours: u64,
@@ -157,7 +160,7 @@ pub fn update_field(
     mut images: ResMut<Assets<Image>>,
 ) {
     let enabled = state.clutter_preview_enabled && state.clutter_native_mode;
-    let Some(index) = client.index.as_ref().filter(|_| enabled) else {
+    let Some(index) = client.index.as_deref().filter(|_| enabled) else {
         field.clear(&mut commands);
         return;
     };
@@ -178,20 +181,24 @@ pub fn update_field(
     // Snapshot the edited tile whenever a finished stroke changed it.
     let revision = (edit.revision, paint.revision, clutter_paint.revision);
     let stroking = edit.stroking() || paint.stroking() || clutter_paint.stroking();
-    if !stroking && (field.edited_source != edit.source || field.edited_revision != revision) {
-        let old = field.edited.as_ref().map(|(first, ..)| *first);
+    let stale = field.edited_source != edit.source || field.edited_revision != revision;
+    field.waited = if stale && !stroking { field.waited + 1 } else { 0 };
+    // A few frames later: the end of a stroke and a change of tile have enough to do.
+    if field.waited > 3 {
+        field.waited = 0;
+        let old = (field.edited.take(), field.edited_paint.take());
         field.edited = loaded.tile.as_ref().zip(edit.grid()).map(|(source, grid)| {
             let mut area = if paint.ready() { paint.preview_area(source) } else { source.clone() };
             clutter_paint.apply_preview(&mut area);
             (first_cell(edit.origin), Arc::new(area), Arc::new(grid))
         });
         field.edited_paint = paint.ready().then(|| paint.render_weight_overlay()).flatten();
-        // The same tile changed: rebuild its cells. Switching tiles keeps them.
-        if field.edited_source == edit.source && let Some(first) = old {
-            for z in 0..16 {
-                for x in 0..16 {
-                    field.drop_cell(&mut commands, first + IVec2::new(x, z));
-                }
+        // The same tile changed: rebuild the cells it changed in. Switching tiles keeps them.
+        if field.edited_source == edit.source
+            && let ((Some((first, area, grid)), painted), Some((_, new_area, new_grid))) = (&old, field.edited.clone()) {
+            for cell in changed_cells((area, grid, painted.as_deref()),
+                (&new_area, &new_grid, field.edited_paint.as_deref())) {
+                field.drop_cell(&mut commands, *first + IVec2::new((cell % 16) as i32, (cell / 16) as i32));
             }
         }
         field.edited_source = edit.source.clone();
@@ -204,10 +211,10 @@ pub fn update_field(
         for coords in &streaming.cross.written {
             let centre = coords.world_center();
             let first = first_cell(Vec2::new(centre[0], centre[2]));
-            for z in 0..16 {
-                for x in 0..16 {
-                    field.drop_cell(&mut commands, first + IVec2::new(x, z));
-                }
+            let painted = streaming.cross.cells.1.get(coords)
+                .filter(|_| streaming.cross.cells.0 == streaming.cross.serial).cloned();
+            for cell in painted.unwrap_or_else(|| (0..256).collect()) {
+                field.drop_cell(&mut commands, first + IVec2::new((cell % 16) as i32, (cell / 16) as i32));
             }
         }
     }
@@ -511,6 +518,34 @@ pub fn update_field(
     field.edited_paint = edited_paint;
 }
 
+pub(crate) type Ground<'a> = (&'a RawArea, &'a HeightGrid, Option<&'a [u8]>);
+
+/// Cells whose plants can differ between two states of a tile.
+pub(crate) fn changed_cells(old: Ground, new: Ground) -> Vec<usize> {
+    let side = SPLAT_CELL_SAMPLES * 4;
+    (0..256).filter(|&cell| {
+        let (cx, cz) = (cell % 16, cell / 16);
+        let blocks = match (&old.0.cells[cell], &new.0.cells[cell]) {
+            (Some(a), Some(b)) => a.blocks != b.blocks,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        // The slope at the rim reaches one height sample further.
+        blocks || ((cz * 16).saturating_sub(1)..=(cz * 16 + 17).min(256)).any(|z| {
+            let start = z * 257 + (cx * 16).saturating_sub(1);
+            let row = start..z * 257 + (cx * 16 + 18).min(257);
+            old.1.heights[row.clone()] != new.1.heights[row]
+        }) || (0..SPLAT_CELL_SAMPLES).any(|z| {
+            let start = ((cz * SPLAT_CELL_SAMPLES + z) * 16 + cx) * side;
+            let row = start..start + side;
+            match (old.2, new.2) {
+                (Some(a), Some(b)) => a[row.clone()] != b[row],
+                (Some(one), None) | (None, Some(one)) => one[row].iter().any(|&v| v != 0),
+                (None, None) => false,
+            }
+        })
+    }).collect()
+}
+
 /// The client's layer weights: `(height scale * blend)^2`, scaled so their sum
 /// stays the sum of the raw blend weights.
 fn layer_weights(cell: &AreaCell, cell_index: usize, x: f32, z: f32, scales: [f32; 4],
@@ -602,6 +637,27 @@ fn sync_lighting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_cells_a_stroke_reached_grow_new_plants() {
+        let area = RawArea { version: 0, compressed: false, original: Vec::new(), chunks: Vec::new(),
+            cells: vec![None; 256], lod_prefix: None };
+        let grid = |raised: Option<usize>| {
+            let mut heights = vec![0.0; 257 * 257];
+            if let Some(at) = raised { heights[at] = 1.0; }
+            HeightGrid { heights, present: vec![true; 257 * 257], cells: 256, min: 0.0, max: 1.0 }
+        };
+        let flat = grid(None);
+        let side = SPLAT_CELL_SAMPLES * 16 * 4;
+        let mut paint = vec![0u8; side * SPLAT_CELL_SAMPLES * 16];
+        assert!(changed_cells((&area, &flat, None), (&area, &flat, Some(&paint))).is_empty());
+        // One texel in the second cell of the second row.
+        paint[side * SPLAT_CELL_SAMPLES + SPLAT_CELL_SAMPLES * 4] = 255;
+        assert_eq!(changed_cells((&area, &flat, None), (&area, &flat, Some(&paint))), [17]);
+        assert_eq!(changed_cells((&area, &flat, Some(&paint)), (&area, &flat, None)), [17]);
+        // A height on a shared corner belongs to four cells.
+        assert_eq!(changed_cells((&area, &flat, None), (&area, &grid(Some(16 * 257 + 16)), None)), [0, 1, 16, 17]);
+    }
 
     #[test]
     fn an_empty_slot_hands_its_weight_to_the_others() {

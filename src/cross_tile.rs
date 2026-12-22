@@ -7,6 +7,8 @@ use bevy::prelude::*;
 use wildstar_formats::zone::ZoneTileCoords;
 
 use crate::clutter_paint::ClutterPaint;
+use crate::patch::{self, Patch, Touch};
+use crate::shaping::Curve;
 use crate::streaming::WorldStreaming;
 use crate::terrain_edit::{StampShape, BrushMode, Step, TerrainEdit};
 use crate::terrain_paint::{Snapshot, TerrainPaint};
@@ -44,12 +46,15 @@ impl Dab {
 }
 
 /// Give the paint stroke on a neighbouring tile the masks of the brush.
-fn mask_neighbour(space: &mut Workspace, main: &TerrainEdit) {
+fn mask_neighbour(streaming: &WorldStreaming, space: &mut Workspace, main: &TerrainEdit) {
     if space.paint.mask.is_some() { return; }
     let masks = &main.options.masks;
     let Some(grid) = space.edit.grid() else { return };
     let Some(mut mask) = masks.grid(&grid.heights, space.edit.origin) else { return };
     masks.with_texture(&mut mask, space.edit.origin, &|id, at| space.paint.coverage(id, at));
+    if masks.curve != Curve::Any {
+        masks.with_curve(&mut mask, space.edit.origin, &streaming.surroundings(&space.edit, main));
+    }
     space.paint.mask = Some(std::sync::Arc::new(mask));
 }
 
@@ -77,16 +82,24 @@ struct TileStep {
     paint: Option<Snapshot>,
 }
 
+/// One undo step over all its tiles.
+#[derive(Default)]
+struct Group {
+    tiles: Vec<TileStep>,
+    /// The list of zone layers, when the step changed it.
+    zone: Option<Vec<crate::zone_layers::ZoneLayer>>,
+}
+
 #[derive(Default)]
 struct History {
-    undo: Vec<Vec<TileStep>>,
-    redo: Vec<Vec<TileStep>>,
+    undo: Vec<Group>,
+    redo: Vec<Group>,
     pushes: u64,
 }
 
 impl History {
-    fn push(&mut self, group: Vec<TileStep>, depth: usize) {
-        if group.is_empty() { return; }
+    fn push(&mut self, group: Group, depth: usize) {
+        if group.tiles.is_empty() && group.zone.is_none() { return; }
         self.pushes += 1;
         self.undo.push(group);
         if self.undo.len() > depth { self.undo.remove(0); }
@@ -99,11 +112,17 @@ pub struct CrossStroke {
     pub tiles: std::collections::HashMap<ZoneTileCoords, Workspace>,
     height: History,
     paint: History,
-    /// Rounding rest of the brushes that run on a passing window.
-    rest: std::collections::HashMap<(i32, i32), f32>,
+    /// The list of zone layers before the change being filed.
+    pub(crate) zone_before: Option<Vec<crate::zone_layers::ZoneLayer>>,
+    /// The last stroke at full strength, while it is being adjusted.
+    pub(crate) adjusted: Option<crate::adjust::Session>,
+    /// Changes with every dab of rain.
+    seed: u64,
     /// Counts write-backs; `written` are the tiles of the last one.
     pub serial: u64,
     pub written: Vec<ZoneTileCoords>,
+    /// The cells painted in them, for the write-back with this serial; without an entry all.
+    pub cells: (u64, std::collections::HashMap<ZoneTileCoords, Vec<usize>>),
 }
 
 pub(crate) fn origin_of(coords: ZoneTileCoords) -> Vec2 {
@@ -113,7 +132,7 @@ pub(crate) fn origin_of(coords: ZoneTileCoords) -> Vec2 {
 
 impl WorldStreaming {
     /// A working copy of a loaded tile, taking over its layers from `main`.
-    fn workspace(&self, coords: ZoneTileCoords, main: &mut TerrainEdit, painter: &TerrainPaint) -> Option<Workspace> {
+    pub(crate) fn workspace(&self, coords: ZoneTileCoords, main: &mut TerrainEdit, painter: &TerrainPaint) -> Option<Workspace> {
         let tile = self.loaded_tiles.get(&coords)?;
         let grid = tile.cached_heights.as_ref()?;
         let mut space = Workspace::default();
@@ -130,6 +149,30 @@ impl WorldStreaming {
         space.paint.color = painter.color;
         space.paint.color_mode = painter.color_mode;
         Some(space)
+    }
+
+    /// The tile of `edit` with enough ground around it for the curve mask.
+    pub fn surroundings(&self, edit: &TerrainEdit, bound: &TerrainEdit) -> Patch {
+        let mut patch = edit.patch_with(bound.options.masks.curve_margin());
+        self.read_patch(&mut patch, bound);
+        patch
+    }
+
+    /// Give the stroke that just began on the bound tile its masks.
+    pub fn mask_bound(&self, edit: &mut TerrainEdit, paint: &TerrainPaint) {
+        edit.mask_texture(&|id, at| paint.coverage(id, at));
+        if edit.wants_curve() {
+            let ground = self.surroundings(edit, edit);
+            edit.mask_curve(&ground);
+        }
+    }
+
+    fn mask_stroke(&self, space: &mut Workspace, bound: &TerrainEdit) {
+        space.edit.mask_texture(&|id, at| space.paint.coverage(id, at));
+        if space.edit.wants_curve() {
+            let ground = self.surroundings(&space.edit, bound);
+            space.edit.mask_curve(&ground);
+        }
     }
 
     /// Give the frame's dab to every other tile it reaches, then close the
@@ -150,17 +193,18 @@ impl WorldStreaming {
             match dab {
                 Dab::Open { .. } => {
                     space.edit.follow_stroke(edit);
-                    space.edit.mask_texture(&|id, at| space.paint.coverage(id, at));
+                    self.mask_stroke(&mut space, edit);
                 }
                 Dab::Height { at, radius, power, hardness, falloff, dt, mode, shape, tip } => {
                     space.edit.follow_stroke(edit);
                     space.edit.options.smudge = edit.options.smudge;
-                    space.edit.mask_texture(&|id, at| space.paint.coverage(id, at));
+                    self.mask_stroke(&mut space, edit);
                     space.show_heights |= space.edit.brush_ext(at, radius, power, hardness, falloff, dt,
                         mode, shape, None, tip);
                 }
                 Dab::Stamp { radius, rise, hardness, falloff, shape, tip, .. } => {
                     space.edit.follow_stroke(edit);
+                    self.mask_stroke(&mut space, edit);
                     space.show_heights |= space.edit.stamp_drag(radius, rise, hardness, falloff, shape, None, tip);
                 }
                 Dab::Pad { at, radius, skirt, height } => {
@@ -169,13 +213,13 @@ impl WorldStreaming {
                 }
                 Dab::Paint { at, id, radius, power, hardness, falloff, dt, shape, tip } => {
                     space.paint.begin();
-                    mask_neighbour(&mut space, edit);
+                    mask_neighbour(self, &mut space, edit);
                     space.show_paint |= space.paint.brush_ext(at, id, radius, power, hardness, falloff, dt,
                         None, shape, tip);
                 }
                 Dab::Color { at, radius, power, hardness, falloff, dt, shape, tip } => {
                     space.paint.begin();
-                    mask_neighbour(&mut space, edit);
+                    mask_neighbour(self, &mut space, edit);
                     space.show_paint |= space.paint.color_brush_ext(at, radius, power, hardness, falloff, dt,
                         None, shape, tip);
                 }
@@ -254,57 +298,42 @@ impl WorldStreaming {
         }
     }
 
+    /// Fill a patch from every loaded tile it touches, the bound one first.
+    pub(crate) fn read_patch(&self, patch: &mut Patch, edit: &TerrainEdit) {
+        edit.read_patch(patch);
+        let Some(bound) = self.bound_tile else { return };
+        let (low, high) = (crate::area_ops::world(patch.low), crate::area_ops::world(patch.high()));
+        for (&coords, tile) in &self.loaded_tiles {
+            let centre = origin_of(coords);
+            if coords == bound || (centre - Vec2::splat(HALF)).cmpgt(high).any()
+                || (centre + Vec2::splat(HALF)).cmplt(low).any() { continue; }
+            if let Some(space) = self.cross.tiles.get(&coords).filter(|s| !s.done) {
+                space.edit.read_patch(patch);
+            } else if let Some(grid) = tile.cached_heights.as_ref() {
+                let mut found = Vec::new();
+                patch.overlap(crate::area_ops::key(centre - Vec2::splat(HALF)), SIDE,
+                    |here, i| if grid.present[i] { found.push((here, grid.heights[i])); });
+                for (here, height) in found { patch.put(here, height, height, 0.0, 1.0); }
+            }
+        }
+    }
+
+    fn write_patch(&mut self, patch: &Patch, at: Vec2, radius: f32, edit: &mut TerrainEdit, paint: &mut TerrainPaint) {
+        let reach = Vec2::splat(radius);
+        self.for_tiles((at - reach, at + reach), edit, paint, &mut |e, _| (e.write_patch(patch), false));
+    }
+
     /// Cut back what a dab pushed out too steeply. This looks at neighbouring
     /// points, so it runs once over all touched tiles together, never per tile:
     /// tiles computed on their own disagree along their border.
     pub fn settle(&mut self, dab: Dab, edit: &mut TerrainEdit, paint: &mut TerrainPaint) {
-        // The rules every brush obeys: the Combine direction and the steepest slope.
-        let shaping = edit.options.shaping;
-        let (slopes, direction) = match dab {
-            Dab::Height { mode, power, .. } => {
-                use BrushMode::*;
-                // Raise combines its shape itself.
-                let direction = if mode == Raise || edit.options.shift_smooth { 0 }
-                    else { shaping.mode.direction() * if power < 0.0 { -1 } else { 1 } };
-                (matches!(mode, Raise | Noise | Sharpen | Pinch | Flatten | Clone | Smudge | Plane), direction)
-            }
-            // Shapes with walls stay as they are.
-            Dab::Stamp { .. } => (!matches!(edit.stamp_shape,
-                StampShape::Cliff | StampShape::Plateau | StampShape::Image), 0),
-            _ => return,
-        };
-        let limit = shaping.max_slope.filter(|_| slopes);
-        if limit.is_none() && direction == 0 && !shaping.limits() { return; }
+        let Some((direction, steepest)) = rules(dab, edit) else { return };
+        edit.stroke_slope = steepest;
         let (at, radius) = dab.reach();
-        let low = crate::area_ops::key(at - Vec2::splat(radius + 4.0));
-        let side = (radius + 4.0).ceil() as usize + 2;
-        let high = (low.0 + side as i32 - 1, low.1 + side as i32 - 1);
-        let range = (crate::area_ops::world(low), crate::area_ops::world(high));
-        let mut points = std::collections::HashMap::new();
-        self.for_tiles(range, edit, paint, &mut |e, _| {
-            e.read_stroke((low, high), &mut points);
-            (false, false)
-        });
-        // NaN marks ground that is not loaded; it limits nothing.
-        let mut heights = vec![f32::NAN; side * side];
-        let mut base = heights.clone();
-        let index = |(x, z): (i32, i32)| (z - low.1) as usize * side + (x - low.0) as usize;
-        for (&k, &(height, before)) in &points {
-            heights[index(k)] = height;
-            base[index(k)] = before;
-        }
-        for (height, &before) in heights.iter_mut().zip(&base) {
-            if direction > 0 { *height = height.max(before); }
-            if direction < 0 { *height = height.min(before); }
-            if height.is_finite() { *height = shaping.clamp(before, *height); }
-        }
-        if let Some(degrees) = limit {
-            crate::combine::limit_slope(&mut heights, &base, side, 2.0, degrees, (0, 0, side - 1, side - 1));
-        }
-        let changed: crate::area_ops::Heights = points.iter()
-            .filter(|(k, p)| heights[index(**k)] != p.0).map(|(&k, _)| (k, heights[index(k)])).collect();
-        if changed.is_empty() { return; }
-        self.for_tiles(range, edit, paint, &mut |e, _| (e.correct_stroke(&changed, false), false));
+        let mut patch = Patch::around(at, radius + 4.0);
+        self.read_patch(&mut patch, edit);
+        patch.settle(&edit.options.shaping, direction, steepest);
+        if patch.changed() { self.write_patch(&patch, at, radius, edit, paint); }
     }
 
     /// Brushes that look at neighbouring points run once over all tiles in
@@ -313,37 +342,23 @@ impl WorldStreaming {
         let Dab::Height { at, radius, power, hardness, falloff, dt, mode, shape, tip } = dab else {
             return false;
         };
-        let looks_around = matches!(mode, BrushMode::Smooth | BrushMode::Sharpen | BrushMode::Erode
-            | BrushMode::Rain | BrushMode::Pinch | BrushMode::Smudge);
-        // The passing tile reaches 256 m from the brush.
-        if !looks_around || radius > 240.0 { return false; }
+        if !patch::looks_around(mode) { return false; }
+        // Eroded material may land just outside the brush.
+        let reach = radius + 4.0;
         if self.active_map.is_some() {
-            self.spread(Dab::Open { at, radius }, edit, paint);
+            self.spread(Dab::Open { at, radius: reach }, edit, paint);
         }
-        let centre = (at / 2.0).round() * 2.0;
-        let reach = radius + 12.0;
-        let low = crate::area_ops::key(centre - Vec2::splat(reach));
-        let high = crate::area_ops::key(centre + Vec2::splat(reach));
-        let range = (crate::area_ops::world(low), crate::area_ops::world(high));
-        let mut points = std::collections::HashMap::new();
-        self.for_tiles(range, edit, paint, &mut |e, _| {
-            e.read_stroke((low, high), &mut points);
-            (false, false)
-        });
-        let mut window = edit.window(centre, &points);
-        window.begin_stroke(at);
-        window.load_rest(&self.cross.rest);
-        window.brush_ext(at, radius, power, hardness, falloff, dt, mode, shape, None, tip);
-        window.save_rest(&mut self.cross.rest);
-        let mut after = std::collections::HashMap::new();
-        window.read_stroke((low, high), &mut after);
-        let changed: crate::area_ops::Heights = after.iter()
-            .filter(|(k, p)| points.get(k).is_some_and(|old| old.0 != p.0))
-            .map(|(&k, p)| (k, p.0)).collect();
-        if !changed.is_empty() {
-            self.for_tiles(range, edit, paint, &mut |e, _| (e.correct_stroke(&changed, true), false));
-            self.settle(dab, edit, paint);
+        let touch = Touch { at, radius, strength: power, hardness, falloff, dt, mode, shape, tip };
+        let mut patch = Patch::around(at, radius + Patch::margin(&touch, &edit.options));
+        self.read_patch(&mut patch, edit);
+        self.cross.seed = self.cross.seed.wrapping_add(1);
+        patch.apply(&touch, &edit.options, self.cross.seed);
+        if let Some((direction, steepest)) = rules(dab, edit) {
+            edit.stroke_slope = steepest;
+            patch.settle(&edit.options.shaping, direction, steepest);
         }
+        // Written even without a visible change: rounding rests add up.
+        self.write_patch(&patch, at, reach, edit, paint);
         true
     }
 
@@ -366,7 +381,6 @@ impl WorldStreaming {
     /// Once no stroke runs: write the neighbours back and file the undo steps.
     pub fn finish_stroke(&mut self, edit: &mut TerrainEdit, paint: &mut TerrainPaint) {
         if edit.stroking() || paint.stroking() { return; }
-        self.cross.rest.clear();
         crate::area_tool::retexture(edit, paint);
         if self.active_map.is_none() { return; }
         let Some(bound) = self.bound_tile else { return };
@@ -379,6 +393,7 @@ impl WorldStreaming {
         if !open.is_empty() {
             self.cross.serial += 1;
             self.cross.written = open.clone();
+            self.cross.cells = (self.cross.serial, Default::default());
         }
         for coords in open {
             let Some(mut space) = self.cross.tiles.remove(&coords) else { continue };
@@ -389,18 +404,56 @@ impl WorldStreaming {
                 .map(|step| TileStep { coords, heights: Some(step), paint: None }));
             painted.extend(space.paint.take_steps().into_iter()
                 .map(|step| TileStep { coords, heights: None, paint: Some(step) }));
+            let before = self.loaded_tiles.get(&coords).filter(|_| !space.edit.has_changes())
+                .map(|t| (t.raw_area.clone(), t.splat_weight_overlay.clone()));
+            self.save_tile(coords, &space.edit, &mut space.paint, &ClutterPaint::default());
+            if let (Some((area, overlay)), Some(tile)) = (before, self.loaded_tiles.get(&coords))
+                && let Some(grid) = &tile.cached_heights {
+                let cells = crate::clutter_field::changed_cells((&area, grid, overlay.as_deref().map(|o| &o[..])),
+                    (&tile.raw_area, grid, tile.splat_weight_overlay.as_deref().map(|o| &o[..])));
+                self.cross.cells.1.insert(coords, cells);
+            }
+            edit.reclaim(&mut space.edit);
+            space.done = true;
+            self.cross.tiles.insert(coords, space);
+        }
+        let zone = self.cross.zone_before.take();
+        self.cross.height.push(Group { tiles: heights, zone }, HEIGHT_DEPTH);
+        self.cross.paint.push(Group { tiles: painted, zone: None }, PAINT_DEPTH);
+    }
+
+    /// The bound tile is drawn from `edit` one frame after a change. When the mouse
+    /// reaches another tile before that, the old one is drawn with the neighbours.
+    pub(crate) fn draw_left_tile(&mut self, edit: &TerrainEdit) {
+        let Some(old) = self.bound_tile.filter(|_| edit.is_ready() && edit.revision != edit.mesh_revision) else { return };
+        self.cross.serial += 1;
+        self.cross.tiles.insert(old, Workspace { show_heights: true, done: true, ..Default::default() });
+    }
+
+    /// Write back working copies that were changed outside of the history.
+    pub(crate) fn finish_quietly(&mut self, edit: &mut TerrainEdit) {
+        let open: Vec<ZoneTileCoords> = self.cross.tiles.iter().filter(|(_, s)| !s.done).map(|(c, _)| *c).collect();
+        if open.is_empty() { return; }
+        self.cross.serial += 1;
+        self.cross.written = open.clone();
+        for coords in open {
+            let Some(mut space) = self.cross.tiles.remove(&coords) else { continue };
             self.save_tile(coords, &space.edit, &mut space.paint, &ClutterPaint::default());
             edit.reclaim(&mut space.edit);
             space.done = true;
             self.cross.tiles.insert(coords, space);
         }
-        self.cross.height.push(heights, HEIGHT_DEPTH);
-        self.cross.paint.push(painted, PAINT_DEPTH);
     }
 
     /// Strokes filed in the zone view: heights, paint.
     pub fn history_counts(&self) -> (u64, u64) {
         (self.cross.height.pushes, self.cross.paint.pushes)
+    }
+
+    /// The tiles of the last height step in the zone view and how they were before.
+    pub(crate) fn last_heights(&self) -> Vec<(ZoneTileCoords, Step)> {
+        self.cross.height.undo.last().into_iter().flat_map(|g| &g.tiles)
+            .filter_map(|s| Some((s.coords, s.heights.clone()?))).collect()
     }
 
     /// Whether there is a step at all, even one whose tile is not loaded.
@@ -412,18 +465,20 @@ impl WorldStreaming {
     /// Undo (or redo) the last stroke on all the tiles it touched.
     pub fn step_back(&mut self, redo: bool, painting: bool, edit: &mut TerrainEdit, paint: &mut TerrainPaint) -> bool {
         self.finish_stroke(edit, paint);
+        self.cross.adjusted = None;
         // A step is taken back on all its tiles or not at all.
         let history = if painting { &self.cross.paint } else { &self.cross.height };
         let missing = (if redo { history.redo.last() } else { history.undo.last() })
-            .is_some_and(|group| group.iter().any(|s| !self.loaded_tiles.contains_key(&s.coords)));
+            .is_some_and(|group| group.tiles.iter().any(|s| !self.loaded_tiles.contains_key(&s.coords)));
         if missing { return false; }
         let history = if painting { &mut self.cross.paint } else { &mut self.cross.height };
         let Some(group) = (if redo { history.redo.pop() } else { history.undo.pop() }) else { return false };
         let mut inverse = Vec::new();
+        let zone = group.zone;
         self.cross.serial += 1;
-        self.cross.written = group.iter().map(|s| s.coords).filter(|&c| Some(c) != self.bound_tile).collect();
+        self.cross.written = group.tiles.iter().map(|s| s.coords).filter(|&c| Some(c) != self.bound_tile).collect();
         // Newest first, so two steps of one tile come off in order.
-        for step in group.into_iter().rev() {
+        for step in group.tiles.into_iter().rev() {
             let coords = step.coords;
             if self.bound_tile == Some(coords) && edit.is_ready() {
                 inverse.push(TileStep { coords,
@@ -445,10 +500,32 @@ impl WorldStreaming {
             space.done = true;
             self.cross.tiles.insert(coords, space);
         }
+        let inverse = Group { tiles: inverse, zone: zone.map(|list| self.swap_zone(list, edit)) };
         let history = if painting { &mut self.cross.paint } else { &mut self.cross.height };
         if redo { history.undo.push(inverse) } else { history.redo.push(inverse) }
         true
     }
+}
+
+/// The rules a dab obeys besides its own shape: the Combine direction (1 up
+/// only, -1 down only) and the steepest slope. `None` when nothing applies.
+fn rules(dab: Dab, edit: &TerrainEdit) -> Option<(i8, Option<f32>)> {
+    use BrushMode::*;
+    let shaping = edit.options.shaping;
+    let (slopes, direction) = match dab {
+        Dab::Height { mode, power, .. } => {
+            // Raise combines its shape itself.
+            let direction = if mode == Raise || edit.options.shift_smooth { 0 }
+                else { shaping.mode.direction() * if power < 0.0 { -1 } else { 1 } };
+            (matches!(mode, Raise | Noise | Sharpen | Pinch | Flatten | Clone | Smudge | Plane), direction)
+        }
+        // Shapes with walls stay as they are.
+        Dab::Stamp { .. } => (!matches!(edit.stamp_shape,
+            StampShape::Cliff | StampShape::Plateau | StampShape::Image), 0),
+        _ => return None,
+    };
+    let steepest = shaping.max_slope.filter(|_| slopes);
+    (steepest.is_some() || direction != 0 || shaping.limits()).then_some((direction, steepest))
 }
 
 /// Which vertex of the tile at `from` lies where vertex `(x, z)` of the tile at `to` does.
@@ -459,12 +536,20 @@ pub fn shared_vertex(to: Vec2, from: Vec2, x: usize, z: usize) -> Option<usize> 
     (inside(fx) && inside(fz)).then(|| fz as usize * SIDE + fx as usize)
 }
 
+impl Workspace {
+    /// The heights to draw. A copy that was written back has handed over its
+    /// layers and no longer counts as ready; the tile holds the same heights.
+    pub(crate) fn drawn(&self, tile: &crate::streaming::StreamedTile) -> Option<wildstar_formats::area::HeightGrid> {
+        self.edit.grid().or_else(|| tile.cached_heights.clone())
+    }
+}
+
 /// Draw the neighbour tiles the brush changed.
 pub fn show_neighbours(
     paint: Res<TerrainPaint>,
     edit: Res<TerrainEdit>,
     state: Res<crate::ParaWorldState>,
-    client: Res<crate::client_data::ClientFiles>,
+    mut loader: ResMut<crate::layer_loader::LayerLoader>,
     mut streaming: ResMut<WorldStreaming>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -478,7 +563,7 @@ pub fn show_neighbours(
         if !space.show_heights { continue; }
         let Some(tile) = streaming.loaded_tiles.get(coords) else { continue };
         let Some(entity) = tile.terrain_entity else { continue };
-        if let Some(grid) = space.edit.grid() {
+        if let Some(grid) = space.drawn(tile) {
             let preview = if state.terrain_view == 5 && !tile.has_splat { 1 } else { state.terrain_view };
             if let Ok((mesh, _)) = crate::terrain::live_mesh(&tile.raw_area, preview, state.texture_index,
                 &grid, Some(*coords), streaming, &edit)
@@ -488,33 +573,22 @@ pub fn show_neighbours(
         }
     }
     let mut overlays: std::collections::HashMap<_, _> = streaming.cross.tiles.iter()
-        .filter(|(_, s)| s.paint.ready() && (s.show_paint || (s.done && s.paint.rebuild_pending)))
+        .filter(|(_, s)| s.paint.ready() && (s.show_paint || s.paint.rebuild_pending))
         .map(|(&coords, s)| (coords, s.paint.streamed_overlay(Some(coords), streaming, &paint)))
         .collect();
     for (coords, space) in &mut streaming.cross.tiles {
         space.show_heights = false;
         let Some(tile) = streaming.loaded_tiles.get_mut(coords) else { continue };
         let Some(entity) = tile.terrain_entity else { continue };
-        // A new texture slot needs the atlas rebaked; that waits for the stroke to end.
-        let rebake = space.done && space.paint.rebuild_pending;
-        if !std::mem::take(&mut space.show_paint) && !rebake { continue; }
+        if !std::mem::take(&mut space.show_paint) && !space.paint.rebuild_pending { continue; }
         if !tile.has_splat || !space.paint.ready() { continue; }
         let Ok(handle) = handles.get(entity) else { continue };
         let Some(mut material) = materials.get_mut(&handle.0) else { continue };
-        if rebake {
-            let Some(index) = client.index.as_ref() else { continue };
-            let preview = space.paint.preview_area(&tile.raw_area);
-            let Ok(mut atlas) = crate::terrain_material::bake(&preview, index) else { continue };
-            let Some(mut data) = atlas.splat.take() else { continue };
-            if space.paint.colors_ready() {
-                space.paint.upload_splat_tint(&tile.raw_area, state.tint.color_source,
-                    data.tint.data.get_or_insert_with(Vec::new));
-            }
-            material.extension = data.into_extension(&mut images, state.terrain_view == 5);
-            state.tint.configure_params(&mut material.extension.params);
+        if std::mem::take(&mut space.paint.rebuild_pending) {
+            loader.show(handle.0.id(), &space.paint, None);
             tile.splat_rebuild_pending = false;
-            space.paint.rebuild_pending = false;
-        } else if space.paint.colors_ready()
+        }
+        if space.paint.colors_ready()
             && let Some(tint) = material.extension.tint.as_ref()
             && let Some(mut image) = images.get_mut(tint) {
             space.paint.upload_splat_tint(&tile.raw_area, state.tint.color_source,
@@ -525,9 +599,43 @@ pub fn show_neighbours(
     streaming.cross.tiles.retain(|_, space| !space.done);
 }
 
+/// Light the edges of freshly loaded tiles by the ground beside them as it is
+/// now, one tile per frame. Their files hold it as it was last saved.
+pub fn show_joins(edit: Res<TerrainEdit>, state: Res<crate::ParaWorldState>, mut streaming: ResMut<WorldStreaming>,
+    mut meshes: ResMut<Assets<Mesh>>, mut components: Query<&mut Mesh3d>) {
+    while let Some(coords) = streaming.joins.pop() {
+        let bound = streaming.bound_tile == Some(coords);
+        let Some(tile) = streaming.loaded_tiles.get(&coords) else { continue };
+        let grid = if bound && edit.is_ready() { edit.grid() } else {
+            streaming.cross.tiles.get(&coords).and_then(|s| s.edit.grid()).or_else(|| tile.cached_heights.clone())
+        };
+        let (Some(entity), Some(grid)) = (tile.terrain_entity, grid) else { continue };
+        if !crate::terrain::border_moved(&tile.raw_area, coords, &streaming, &edit) { continue; }
+        let preview = if state.terrain_view == 5 && !tile.has_splat { 1 } else { state.terrain_view };
+        if let Ok((mesh, _)) = crate::terrain::live_mesh(&tile.raw_area, preview, state.texture_index, &grid,
+            Some(coords), &streaming, &edit)
+            && let Ok(mut component) = components.get_mut(entity) {
+            component.0 = meshes.add(mesh);
+        }
+        break;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_beside_changed_ground_is_lit_anew() {
+        use wildstar_formats::area::{RawArea, builder::AreaBuilder};
+        let (here, east) = (ZoneTileCoords::new(64, 64), ZoneTileCoords::new(64, 65));
+        let area = RawArea::from_bytes(AreaBuilder::flat(0.0, 0).build().unwrap()).unwrap();
+        let (mut streaming, edit) = (WorldStreaming::default(), TerrainEdit::default());
+        streaming.loaded_tiles.insert(east, flat_tile(east));
+        assert!(!crate::terrain::border_moved(&area, here, &streaming, &edit));
+        streaming.loaded_tiles.get_mut(&east).unwrap().cached_heights.as_mut().unwrap().heights[40 * SIDE + 1] = 3.0;
+        assert!(crate::terrain::border_moved(&area, here, &streaming, &edit));
+    }
 
     pub(crate) fn flat_tile(coords: ZoneTileCoords) -> crate::streaming::StreamedTile {
         use wildstar_formats::area::{HeightGrid, RawArea};

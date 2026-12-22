@@ -99,21 +99,24 @@ pub enum Op {
     Canyon,
     Island,
     Coast,
+    /// Water erosion; see `erosion`, which runs it in the background.
+    Water,
 }
 
 impl Op {
     /// In the order of the numbers saved in layer files.
-    pub const ALL: [Op; 12] = [Op::Smooth, Op::Noise, Op::Raise, Op::Level, Op::Scale, Op::Terrace,
-        Op::Erode, Op::Mountain, Op::Range, Op::Canyon, Op::Island, Op::Coast];
+    pub const ALL: [Op; 13] = [Op::Smooth, Op::Noise, Op::Raise, Op::Level, Op::Scale, Op::Terrace,
+        Op::Erode, Op::Mountain, Op::Range, Op::Canyon, Op::Island, Op::Coast, Op::Water];
 
     /// Adds a shape to the ground whatever its height, so it can be a layer.
     pub fn additive(self) -> bool {
-        !matches!(self, Op::Smooth | Op::Level | Op::Scale | Op::Terrace | Op::Erode)
+        !matches!(self, Op::Smooth | Op::Level | Op::Scale | Op::Terrace | Op::Erode | Op::Water)
     }
 }
 
-pub const FILTERS: [(Op, &str); 7] = [(Op::Smooth, "Smooth"), (Op::Noise, "Noise"), (Op::Raise, "Raise"),
-    (Op::Level, "Level"), (Op::Scale, "Exaggerate"), (Op::Terrace, "Terraces"), (Op::Erode, "Erosion")];
+pub const FILTERS: [(Op, &str); 8] = [(Op::Smooth, "Smooth"), (Op::Noise, "Noise"), (Op::Raise, "Raise"),
+    (Op::Level, "Level"), (Op::Scale, "Exaggerate"), (Op::Terrace, "Terraces"), (Op::Erode, "Landslide"),
+    (Op::Water, "Water erosion")];
 pub const GENERATORS: [(Op, &str); 5] = [(Op::Mountain, "Mountain"), (Op::Range, "Hill range"),
     (Op::Canyon, "Canyon"), (Op::Island, "Island"), (Op::Coast, "Coast")];
 
@@ -154,6 +157,12 @@ pub fn apply(settings: &OpSettings, weights: &Heights, ground: &Heights) -> Heig
     let shift = Vec2::new(settings.seed as f32 * 37.13, settings.seed as f32 * 91.77);
     let noise = |p: Vec2, size: f32, kind| terrain_tools::noise(p + shift * size, size.max(2.0), kind);
 
+    if settings.op == Op::Water {
+        let water = crate::erosion::Water { seed: settings.seed, ..Default::default() };
+        return crate::erosion::run(&water, weights, ground, &Default::default(), &Default::default())
+            .map(|out| out.heights).unwrap_or_default();
+    }
+
     let mut work = ground.clone();
     if settings.op == Op::Smooth {
         for _ in 0..settings.passes.clamp(1, 32) {
@@ -191,7 +200,7 @@ pub fn apply(settings: &OpSettings, weights: &Heights, ground: &Heights) -> Heig
         let local = turn.rotate((at - centre) / half);
         let radial = local.length();
         let new = match settings.op {
-            Op::Smooth | Op::Erode => return (k, work[&k]),
+            Op::Smooth | Op::Erode | Op::Water => return (k, work[&k]),
             Op::Noise => old + settings.height * 0.25 * noise(at, settings.size, NoiseKind::Fbm),
             Op::Raise => old + settings.height,
             Op::Level => old + (mean - old) * (settings.amount / 2.0).clamp(0.0, 1.0),

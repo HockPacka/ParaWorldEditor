@@ -42,6 +42,8 @@ pub struct BrushPreview {
     pub shape_mode: usize,
     pub custom_tip: bool,
     pub clone_anchor: Option<Vec2>,
+    /// Nearly no fill, so the paint under the brush keeps its colour.
+    pub faint: bool,
 }
 impl BrushPreview {
     pub fn show(&mut self,hit:Vec3,radius:f32,hardness:f32,falloff:f32,
@@ -59,6 +61,7 @@ impl BrushPreview {
         self.shape_mode=shape_mode;
         self.custom_tip=custom_tip;
         self.clone_anchor=clone_anchor;
+        self.faint=false;
     }
 }
 #[derive(Resource,Default)]
@@ -186,7 +189,8 @@ fn build_mesh_on(edit:&TerrainEdit,p:&BrushPreview,ground:&dyn Fn(Vec2)->Option<
                 influence *= tip;
             }
             // Low-opacity projection with a more visible full-strength core.
-            let alpha=if distance>=radius{0.0}else{0.06+0.16*influence};
+            let alpha=if distance>=radius{0.0}
+                else if p.faint{0.01+0.03*influence}else{0.06+0.16*influence};
             row.push(g.point(edit,ground,pos,[p.color[0],p.color[1],p.color[2],alpha],
                              SURFACE_OFFSET));
         }

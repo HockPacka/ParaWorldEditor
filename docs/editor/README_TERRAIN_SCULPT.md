@@ -9,7 +9,7 @@
 ## Usage
 
 1. Configure an indexed WildStar ClientData root.
-2. Keep **World > Open AREA standalone (editable)** enabled (default). Open a source `.area` through **File > Open AREA...**. Use **Open Zone...** when you want read-only world streaming instead.
+2. Open a source `.area` through **File > Open file...**. Use **Open map...** when you want read-only world streaming instead.
 3. Select the **Sculpt** dock; click/drag on terrain with the **left mouse button**. The yellow ring previews brush influence. Right mouse button continues to rotate the camera and middle mouse button pans.
 4. Use **Height Brush** to raise terrain and Ctrl to lower it. Hold Shift to smooth. In **Flatten**, Alt+click picks a fixed height from the ground.
 5. **Edit > Undo / Redo** (also Ctrl+Z, Ctrl+Y) work one entire mouse stroke at a time. A history of 24 strokes is kept.

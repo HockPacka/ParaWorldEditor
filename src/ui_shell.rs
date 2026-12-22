@@ -69,6 +69,9 @@ pub fn keys(ctx: &egui::Context, state: &mut ParaWorldState) {
         if i.key_pressed(Key::Escape) && state.dock_tab == TERRAIN && matches!(state.mode, 16 | 17) {
             state.area.release = true;
         }
+        if i.key_pressed(Key::Escape) && state.dock_tab == TERRAIN && state.mode == crate::points::MODE {
+            state.points.escape = true;
+        }
         if i.key_pressed(Key::M) {
             state.show_map = !state.show_map;
         }
@@ -149,37 +152,14 @@ fn entry(ui: &mut egui::Ui, state: &mut ParaWorldState, name: &'static str) {
 }
 
 pub fn top_bar(ui_root: &mut egui::Ui, state: &mut ParaWorldState,
-    streaming: &mut streaming::WorldStreaming, commands: &mut Commands,
+    streaming: &streaming::WorldStreaming, loaded: &LoadedArea,
     client: &client_data::ClientFiles) {
     egui::Panel::top("paraworld-top-bar")
         .frame(egui::Frame::default().fill(PAPER).inner_margin(egui::Margin::symmetric(6, 3)))
         .show(ui_root, |ui| {
             ui.horizontal(|ui| {
                 ui.menu_button("File", |ui| {
-                    for name in ["New AREA...", "Open AREA...", "Open AREA by path...",
-                        "Open Zone (World Streaming)...", "Open Model (.m3/.i3)..."] {
-                        entry(ui, state, name);
-                    }
-                    ui.checkbox(&mut state.area_standalone, "Open AREA as single tile");
-                    if streaming.active_map.is_some() && ui.button("Unload zone").clicked() {
-                        streaming.clear_all(commands);
-                        streaming.active_map = None;
-                        ui.close();
-                    }
-                    ui.separator();
-                    entry(ui, state, "Save As");
-                    entry(ui, state, "Export AREA Bundle...");
-                    ui.separator();
-                    let game = debug_client::folder()
-                        .map_or_else(|| "none chosen".into(), |p| p.display().to_string());
-                    if ui.button("Game folder...")
-                        .on_hover_text(format!("Save writes into its Map folder\n{game}")).clicked() {
-                        if let Some(text) = debug_client::choose() {
-                            state.status = text;
-                        }
-                        ui.close();
-                    }
-                    entry(ui, state, "ClientData Settings...");
+                    file_menu::show(ui, state, streaming, loaded, client);
                 });
                 ui.menu_button("Edit", |ui| {
                     if ui.button("History").clicked() {
@@ -208,6 +188,7 @@ pub fn top_bar(ui_root: &mut egui::Ui, state: &mut ParaWorldState,
                         entry(ui, state, "3D AREA View");
                     });
                 });
+                ui.menu_button("AI", |ui| state.mcp.menu(ui));
                 ui.menu_button("Help", |ui| {
                     ui.checkbox(&mut state.help_window, "Keyboard shortcuts");
                 });
@@ -239,9 +220,9 @@ pub fn top_bar(ui_root: &mut egui::Ui, state: &mut ParaWorldState,
                             state.status = "Restarting the world server...".into();
                             ui.close();
                         }
-                    }).response.on_hover_text("Restart the NexusForever world server after a save changed tables or the map");
+                    }).response.on_hover_text("Check the server, or restart it after a save changed tables or the map");
                     ui.menu_button("Go to \u{25be}", |ui| {
-                        let names = crate::zone_sky::zone_names(&mut state.zone_sky, client.index.as_ref())
+                        let names = crate::zone_sky::zone_names(&mut state.zone_sky, client.index.as_deref())
                             .cloned().unwrap_or_default();
                         let places = crate::teleport::destinations(streaming, &names);
                         if places.is_empty() {
@@ -449,6 +430,8 @@ pub fn windows(ctx: &egui::Context, state: &mut ParaWorldState, loaded: &LoadedA
                 ("M", "Map"),
                 ("Ctrl+Z / Ctrl+Y", "Undo / redo (also Ctrl+Shift+Z)"),
                 ("Ctrl+S", "Save into the game folder"),
+                ("Ctrl+N / Ctrl+O", "New map / open a map"),
+                ("Ctrl+Shift+O", "Open a tile or model file"),
                 ("Alt + 1 - 9", "Pick an entry of the texture or colour palette"),
                 ("", "Camera"),
                 ("W A S D", "Move (in the orbit view: pan over the ground)"),
@@ -468,6 +451,8 @@ pub fn windows(ctx: &egui::Context, state: &mut ParaWorldState, loaded: &LoadedA
                 ("Shift (held)", "Smooth"),
                 ("Ctrl + click", "Clone brush: pick the source"),
                 ("Alt + click, twice", "Plane brush: two points define the slope"),
+                ("Shift / Ctrl + click", "Points: add a point / take one away"),
+                ("Esc", "Points: let go of the drag, then of the points"),
                 ("Esc", "Chunk tool: let go of the drag, the copy, then the selection"),
                 ("", "Paint"),
                 ("Shift + drag", "Texture brush: erase"),
@@ -520,7 +505,7 @@ pub fn tile_tool(ui: &mut egui::Ui, state: &mut ParaWorldState, loaded: &mut Loa
             .inspect(|_| state.water_tool.refresh = path.clone())
     } else {
         zone_sky::panel(ui, &mut state.zone_sky, &mut state.selected_cell, tile,
-            client.index.as_ref(), streaming, &mut state.zone_content, &mut state.data)
+            client.index.as_deref(), streaming, &mut state.zone_content, &mut state.data)
             .map(|change| match change {
                 zone_sky::Change::Assigned(area) => area,
                 zone_sky::Change::Reverted(area) => (*area).clone(),

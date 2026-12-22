@@ -14,7 +14,7 @@ pub struct ClientFiles {
     pub settings_open:bool,
     pub scanning:bool,
     pub status:String,
-    pub index:Option<AssetIndex>,
+    pub index:Option<std::sync::Arc<AssetIndex>>,
     receiver:Mutex<Option<Receiver<AssetIndex>>>,
     /// Decoded .m3/.i3 prop meshes; dropped together with the index on re-scan.
     pub prop_models:crate::props::PropModelCache,
@@ -25,7 +25,7 @@ impl Default for ClientFiles {
             root_text:String::new(),
             settings_open:false,
             scanning:false,
-            status:"ClientData not configured (optional). Open Settings > ClientData Settings... to configure.".into(),
+            status:"ClientData not configured (optional). Open File > Settings... to configure.".into(),
             index:None,
             receiver:Mutex::new(None),
             prop_models:Default::default(),
@@ -94,7 +94,7 @@ impl ClientFiles {
                     "Asset index ready: {} unique files, ClientData: {}, ClientDataEN: {}",
                     index.file_count(),index.scanned[0],index.scanned[1]);
                 if let Some(roots)=index.roots.as_ref(){save_root(&roots.selected);}
-                self.index=Some(index);
+                self.index=Some(std::sync::Arc::new(index));
                 *self.receiver.lock().expect("asset receiver lock")=None;
             }
             Some(Err(TryRecvError::Disconnected))=>{
@@ -129,20 +129,6 @@ impl ClientFiles {
             self.root_text=folder.to_string_lossy().into_owned();
             self.begin_scan();
         }
-    }
-    pub fn choose_area(&self,current_path:&str)->Option<PathBuf>{
-        let mut picker=FileDialog::new()
-            .set_title("WildStar .area-Datei öffnen")
-            .add_filter("WildStar AREA", &["area"]);
-        let selected_area=Path::new(current_path);
-        let existing_parent=selected_area.parent().filter(|p|p.is_dir());
-        if let Some(folder)=existing_parent {
-            picker=picker.set_directory(folder);
-        }else if let Some(root)=self.index.as_ref().and_then(|i|i.roots.as_ref()){
-            let map_dir=root.client_data.join("Map");
-            picker=picker.set_directory(if map_dir.is_dir(){&map_dir}else{&root.client_data});
-        }
-        picker.pick_file()
     }
     pub fn client_data_dir(&self) -> Option<PathBuf> {
         self.index.as_ref().and_then(|i| i.roots.as_ref()).map(|r| r.client_data.clone())

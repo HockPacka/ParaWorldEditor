@@ -9,6 +9,8 @@ mod shaping;
 mod shaping_ui;
 mod area_ops;
 mod area_tool;
+mod zone_layers;
+mod points;
 mod combine;
 mod tools;
 mod chunk_file;
@@ -34,6 +36,19 @@ mod regions;
 mod heightmap;
 mod terrain_extras;
 mod npc_write;
+mod world_db;
+mod mcp;
+mod mcp_tools;
+mod bezgelor_npcs;
+mod material_ui;
+mod own_materials;
+mod adjust;
+mod erosion;
+mod ground_preview;
+mod ridge;
+mod river_course;
+mod patch;
+mod parat;
 mod play;
 mod setup;
 mod npc;
@@ -59,6 +74,7 @@ mod clutter_rebuild;
 mod clutter_wind;
 mod clutter_paint;
 mod terrain_material;
+mod layer_loader;
 mod water;
 mod prop_anim;
 mod prop_edit;
@@ -81,6 +97,7 @@ mod zone_sky;
 mod zone_map;
 mod water_tool;
 mod zone_content;
+mod file_menu;
 mod ui_shell;
 mod minimap;
 use bevy::prelude::*;
@@ -101,6 +118,14 @@ const INK: egui::Color32 = egui::Color32::from_rgb(65, 58, 54);
 
 #[derive(Resource)]
 struct ParaWorldState {
+    /// Lets an AI client use the editor.
+    mcp: mcp::Host,
+    /// Step of the history now, and at the last save. The tools compare with the
+    /// loaded tiles and know nothing of a save.
+    change: u64,
+    saved_change: Option<u64>,
+    sky_unsaved: bool,
+    file: file_menu::FileMenu,
     zone_sky: zone_sky::ZoneSky,
     zone_content: zone_content::ZoneContent,
     water_tool: water_tool::WaterTool,
@@ -136,6 +161,8 @@ struct ParaWorldState {
     path_drag: Option<usize>,
     follow_rules: bool,
     area: area_tool::AreaTool,
+    points: points::PointTool,
+    zone_layers: zone_layers::Panel,
     /// Where a stamp would land, for the preview: centre and radius.
     stamp_preview: Option<(Vec2, f32)>,
 
@@ -172,11 +199,17 @@ struct ParaWorldState {
     pen: pen::Pen,
     status: String,
     raw_view: bool,
-    open_area_dialog: bool,
+    open_file_dialog: bool,
+    /// Model picked in "Open file...", until unsaved work is dealt with.
+    chosen_model: Option<String>,
+    /// "Save as .ParaT": the next save writes there instead of the AREA.
+    parat_target: Option<std::path::PathBuf>,
+    parat_save_dialog: bool,
+    parat_new_map: bool,
+    parat_add_material: bool,
+    materials_window: material_ui::MaterialWindow,
     new_area_dialog: bool,
     new_area_options: new_area::Options,
-    open_area_path_dialog: bool,
-    open_model_dialog: bool,
     pending_model_load: Option<String>,
     /// Save into the game folder without a dialog ("Save to Game", Ctrl+S).
     save_to_game: bool,
@@ -238,6 +271,8 @@ struct ParaWorldState {
     open_custom_tip_dialog: bool,
     data: data_tool::DataTool,
     aids: view_aids::ViewAids,
+    adjust: adjust::Slider,
+    ground_preview: ground_preview::Wanted,
     regions: regions::Regions,
     extras: terrain_extras::Extras,
     custom_tip_tex: Option<(u64, egui::TextureHandle)>,
@@ -245,6 +280,11 @@ struct ParaWorldState {
 impl Default for ParaWorldState {
     fn default() -> Self {
         Self {
+            mcp: Default::default(),
+            change: 0,
+            saved_change: None,
+            sky_unsaved: false,
+            file: Default::default(),
             zone_sky: Default::default(),
             zone_content: Default::default(),
             water_tool: Default::default(),
@@ -253,10 +293,11 @@ impl Default for ParaWorldState {
             aids: {
                 let set = std::env::var("PARAWORLD_AIDS").unwrap_or_default();
                 view_aids::ViewAids { figure_height: 1.8, slope: set.contains("slope"), data: set.contains("data"),
+                    change: set.contains("change"), masks: set.contains("masks"),
                     grid: if set.contains("grid") { 32 } else { 0 },
                     contour: if set.contains("contour") { 5 } else { 0 }, ..Default::default() }
             },
-            regions: Default::default(), extras: Default::default(),
+            adjust: Default::default(), ground_preview: Default::default(), regions: Default::default(), extras: Default::default(),
             active: "Terrain Sculpt",
             play_requested: false,
             teleport_requested: false,
@@ -273,6 +314,8 @@ impl Default for ParaWorldState {
             auto_splat_requested: false, splat_heights_requested: false, dabs: Vec::new(),
             stroke: Default::default(), path_drag: None, follow_rules: false, stamp_preview: None, tool_memory: Default::default(),
             area: area_tool::AreaTool::new(),
+            points: points::PointTool::default(),
+            zone_layers: Default::default(),
             stamp_drag_start: None, stamp_drag_base: 0.0, stamp_ground: 0.0, stamp_live: None,
             clutter_preview_enabled: true,
             clutter_native_mode: true,
@@ -294,17 +337,24 @@ impl Default for ParaWorldState {
             clutter_wind_speed: 1.5,
             clutter_wind_direction: Vec2::new(0.8,0.6),
             grid: false, texture_index: 0,
-            tint: terrain_splat::TintSettings::default(),
+            tint: terrain_splat::TintSettings {
+                debug_mode: if std::env::var("PARAWORLD_AIDS").is_ok_and(|v| v.contains("clay")) { terrain_splat::CLAY } else { 0 },
+                ..Default::default()
+            },
             search: String::new(),
             palettes: Default::default(),
             pen: Default::default(),
             status: concat!("ParaWorld Editor ", env!("CARGO_PKG_VERSION"), " Alpha").to_string(),
             raw_view: true,
-            open_area_dialog: false,
+            open_file_dialog: false,
+            chosen_model: None,
+            parat_target: None,
+            parat_save_dialog: false,
+            parat_new_map: false,
+            parat_add_material: false,
+            materials_window: Default::default(),
             new_area_dialog: false,
             new_area_options: new_area::Options::default(),
-            open_area_path_dialog: false,
-            open_model_dialog: false,
             pending_model_load: None,
             replace_with_model: false,
             save_to_game: false,
@@ -452,6 +502,8 @@ fn setup_scene(mut commands: Commands, mut state: ResMut<ParaWorldState>,
             ..default()
         },
         PrimaryEguiContext,
+        // Otherwise it also draws the lines of the 3D view, flat and in the wrong place.
+        bevy::camera::visibility::RenderLayers::none(),
     ));
     commands.spawn((
         ParaWorldCamera,
@@ -599,6 +651,12 @@ fn load_raw_area(
         return;
     }
     let Some(path)=state.pending_load.take() else {return;};
+    // A .ParaT working copy brings the materials of its map folder.
+    if let Some(parat)=parat::linked(Path::new(&path)) {
+        if let Err(error)=own_materials::set(own_materials::map_folder(&parat).as_deref()) {
+            state.status=format!("Map materials not loaded: {error}");
+        }
+    }
     sky_mgr.current_sky_id = None;
     let path_buf = Path::new(&path);
     let tile_coords = ZoneTileCoords::from_path_or_name(&path);
@@ -627,6 +685,7 @@ fn load_raw_area(
 
     match area::RawArea::from_path(Path::new(&path)) {
         Ok(tile)=>{
+            file_menu::forget_edits(&mut state);
             paint.reset();
             clutter_paint.reset();
             state.weight_research_report=None;
@@ -710,7 +769,7 @@ fn load_raw_area(
                         loaded.layer_notes.clear();
                         loaded.missing_textures.clear();
                         loaded.layer_status=String::from("WorldLayer material unavailable");
-                        let atlas=client.index.as_ref().and_then(|index|{
+                        let atlas=client.index.as_deref().and_then(|index|{
                             match terrain_material::bake(&tile,index){
                                 Ok(atlas)=>Some(atlas),
                                 Err(error)=>{
@@ -792,7 +851,7 @@ fn load_raw_area(
                         }
 
                         loaded.prop_entities=props::spawn_props(&mut commands, &loaded.props, &mut meshes, &mut materials, &mut layered_materials, &mut images,
-                            client.index.as_ref(), &client.prop_models);
+                            client.index.as_deref(), &client.prop_models);
 
                         state.status=format!(
                             "AREA | {} cells | {} props | {} water | {} | {}",
@@ -845,7 +904,7 @@ fn load_model_preview(
         state.dock_tab = 3;
         return;
     }
-    let Some(index) = client.index.as_ref() else {
+    let Some(index) = client.index.as_deref() else {
         state.status = "Choose and index the WildStar ClientData root before opening models.".into();
         return;
     };
@@ -892,6 +951,7 @@ fn load_model_preview(
             loaded.prop_entities = scene.entities.clone();
             edit.reset();
             paint.reset();
+            file_menu::forget_edits(&mut state);
             viewer.set_preview(virtual_path.clone(), &scene);
             loaded.tile = None;
             loaded.props.clear();
@@ -966,17 +1026,24 @@ fn refresh_edited_terrain(
 fn refresh_painted_splat(
     state: Res<ParaWorldState>,
     loaded: Res<LoadedArea>,
-    client: Res<client_data::ClientFiles>,
     mut streaming: ResMut<streaming::WorldStreaming>,
     mut paint: ResMut<terrain_paint::TerrainPaint>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<terrain_splat::TerrainMaterial>>,
     mesh_materials: Query<&MeshMaterial3d<terrain_splat::TerrainMaterial>>,
+    mut loader: ResMut<layer_loader::LayerLoader>,
+    decal: Res<brush_decal::BrushPreview>,
     mut last_source: Local<Option<u32>>,
     mut last_entity: Local<Option<Entity>>,
     mut last_upload: Local<Option<std::time::Instant>>,
 ) {
     if !paint.ready() || !loaded.terrain_splat {return;}
+    if let Some(component)=loaded.mesh_entity.and_then(|entity| mesh_materials.get(entity).ok()) {
+        // The chosen texture is read as soon as the brush is over the ground.
+        let next=paint.selected_id.filter(|_| state.dock_tab==1 && state.paint_tool=="Texture Brush"
+            && decal.position.is_some());
+        if next.is_some() || paint.rebuild_pending { loader.show(component.0.id(), &paint, next); }
+    }
     // Each padded RGBA atlas takes about 4 MiB. Cap live-stroke uploads at 30 Hz, but
     // upload immediately after release so the final texels are never delayed.
     let now=std::time::Instant::now();
@@ -993,37 +1060,14 @@ fn refresh_painted_splat(
     }
     let Ok(component)=mesh_materials.get(entity) else{return;};
     let Some(mut material)=materials.get_mut(&component.0) else{return;};
-    // Entering cells with a new WorldLayer ID can dirty several cells in one
-    // stroke. Reuse the current atlas while drawing and rebake it only once.
-    if paint.rebuild_pending && !paint.stroking() {
-        let Some(index)=client.index.as_ref() else{return;};
-        let preview=paint.preview_area(source);
-        match terrain_material::bake(&preview,index) {
-            Ok(mut atlas)=>{
-                let Some(mut data)=atlas.splat.take() else{
-                    paint.error="Rebake failed: no runtime splat available".into();
-                    return;
-                };
-                if paint.colors_ready(){
-                    paint.upload_splat_tint(source, state.tint.color_source,
-                        data.tint.data.get_or_insert_with(Vec::new));
-                }
-                material.extension=data.into_extension(&mut images,state.terrain_view==5);
-                material.extension.set_paint_weights(&mut images, paint.streamed_overlay(streaming.bound_tile, &streaming, &paint));
-                state.tint.configure_params(&mut material.extension.params);
-                paint.rebuild_pending=false;
-                if let Some(tile)=streaming.bound_tile.and_then(|coords|
-                    streaming.loaded_tiles.get_mut(&coords)){
-                    tile.splat_rebuild_pending=false;
-                }
-                paint.gpu_weights_revision=paint.weights_revision;
-                paint.gpu_colors_revision=paint.colors_revision;
-                paint.gpu_revision=paint.revision;
-                paint.error.clear();
-            }
-            Err(err)=>{paint.error=format!("WorldLayer preview rebuild failed: {err}");}
-        }
-    }else{
+    // Textures new to a cell show at once: the loader adds them to the tile's arrays.
+    if std::mem::take(&mut paint.reload_materials) { loader.reload(component.0.id()); }
+    paint.rebuild_pending=false;
+    if let Some(tile)=streaming.bound_tile.and_then(|coords|
+        streaming.loaded_tiles.get_mut(&coords)){
+        tile.splat_rebuild_pending=false;
+    }
+    {
         let need_weights = paint.weights_revision != paint.gpu_weights_revision || entity_changed;
         let need_colors = paint.colors_revision != paint.gpu_colors_revision || source_changed || entity_changed;
         let mut uploaded=true;
@@ -1218,6 +1262,8 @@ fn main() {
         .add_systems(Update, sky::sync_terrain_sh.after(sky::update_sky_lighting))
         .add_systems(Update, sky::update_sky_environment.after(sky::update_sky_lighting))
         .add_systems(Update, shot::screenshot_tool)
+        .add_systems(First, shot::paint_with_mouse.after(bevy::time::TimeSystems))
+        .add_systems(First, shot::follow_clicks.after(bevy::time::TimeSystems))
         .add_systems(Update, props::sync_atmospheric_cards)
         .add_systems(Update, npc::update_npcs)
         .add_systems(Update, perf::measure)
@@ -1225,15 +1271,21 @@ fn main() {
         .add_systems(Update, thumbnails::render_thumbnails)
         .add_systems(PostUpdate, prop_tint::apply_prop_tints)
         .add_systems(EguiPrimaryContextPass, (editor_ui,brush_decal::update).chain())
+        .init_resource::<layer_loader::LayerLoader>()
+        .add_systems(Update, layer_loader::run.after(refresh_painted_splat).after(cross_tile::show_neighbours))
         .add_systems(Update, cross_tile::show_neighbours)
+        .add_systems(Update, cross_tile::show_joins.after(refresh_edited_terrain).after(cross_tile::show_neighbours))
         .add_systems(Update, window_icon::set_window_icon)
         .add_systems(Update, shaping_ui::stamp_preview)
-        .add_systems(Update, area_tool::show)
+        .add_systems(Update, (area_tool::show, terrain_extras::preview_ridge, points::show, ground_preview::draw).chain()
+            .after(refresh_edited_terrain).after(cross_tile::show_neighbours).after(refresh_terrain_view))
         .init_resource::<view_aids::Overlays>()
         .add_plugins(view_filters::ViewFiltersPlugin)
         .add_systems(Update, (terrain_extras::refresh_data, view_aids::update_overlays,
             view_aids::draw_measures, terrain_extras::draw_regions))
         .run();
+    // An NPC placed just before closing still has to reach the server's file.
+    bezgelor_npcs::finish();
 }
 /// The World.tbl id of the map folder `map`, as the server finds it (lowest id wins).
 fn world_id_of(map:&str,client:&client_data::ClientFiles)->Option<u32>{
@@ -1241,7 +1293,7 @@ fn world_id_of(map:&str,client:&client_data::ClientFiles)->Option<u32>{
     let own=debug_client::folder().map(|g|g.join("DB").join("World.tbl")).filter(|p|p.is_file());
     let path=match own {
         Some(own)=>own,
-        None=>client.index.as_ref()?.resolve("DB/World.tbl")?.path.clone(),
+        None=>client.index.as_deref()?.resolve("DB/World.tbl")?.path.clone(),
     };
     let table=wildstar_formats::tbl::Table::read_file(&path).ok()?;
     table.rows.iter()
@@ -1343,7 +1395,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             root.set_width(ctx.content_rect().width());
             root.set_height(ctx.content_rect().height());
             egui::CentralPanel::no_frame().show(root, |ui| {
-                ui_shell::top_bar(ui, &mut state, streaming.as_mut(), &mut commands, &client);
+                ui_shell::top_bar(ui, &mut state, &streaming, &loaded, &client);
                 ui_shell::view_bar(ui, &mut state);
                 ui_shell::status_line(ui, &state, &loaded, orbit.as_mut(), streaming.as_ref());
                 ui_shell::tool_rail(ui, &mut state);
@@ -1359,6 +1411,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             });
         });
     ui_shell::keys(ctx, &mut state);
+    file_menu::keys(ctx, &mut state);
     state.view_focus = Vec2::new(orbit.focus.x, orbit.focus.z);
     state.cursor_info = brush_preview.position.and_then(|at| {
         let h = |dx: f32, dz: f32| edit.surface_height(Vec2::new(at.x + dx, at.y + dz));
@@ -1375,8 +1428,16 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
     });
     terrain_extras::run_requests(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut(), loaded.as_mut(),
         &prop_scene);
+    let zone_changed=zone_layers::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut());
+    let points_moved=points::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut());
     let grouped=area_tool::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut(), loaded.as_mut(),
         &mut prop_scene);
+    let view=orbit.rect.map(|r|r.map(|v|(v*orbit.ui_pixels_per_point).max(0.) as u32));
+    let busy=ctx.input(|i|i.pointer.any_down());
+    state.change=history.serial;
+    let by_ai=mcp_tools::run(mcp_tools::World {state:&mut state,edit:&mut edit,paint:&mut paint,clutter:&mut clutter_paint,
+        streaming:&mut streaming,loaded:&mut loaded,orbit:&mut orbit,npcs:&mut npcs,props:&mut prop_scene,
+        client:&client,commands:&mut commands,view},busy);
     // Keyboard undo/redo when no text editor is focused.
     if !ctx.egui_wants_keyboard_input() {
         let (undo,redo)=ctx.input(|i|(
@@ -1402,7 +1463,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
     ];
     {
         let tool=state.sculpt_tool;
-        if let Some(label)=grouped {
+        if let Some(label)=grouped.or(points_moved).or(zone_changed).or(by_ai) {
             history.observe_group(counts,label);
         }
         history.observe(counts,&|kind| match kind {
@@ -1414,6 +1475,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             history::Kind::Places => "Places".into(),
         });
     }
+    adjust::run(&mut state, &history, counts[0], ctx.input(|i|i.pointer.any_down()),
+        &mut edit, &mut paint, &mut streaming);
     let jump=std::mem::take(&mut state.history_jump);
     let undo=std::mem::take(&mut state.terrain_undo_request) as i32;
     let redo=std::mem::take(&mut state.terrain_redo_request) as i32;
@@ -1526,7 +1589,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
         state.status=text;
     }
     let busy=edit.stroking() || paint.stroking() || ctx.input(|i|i.pointer.any_down());
-    if autosave.due() && !busy {
+    if autosave.due() && !busy && streaming.ready_ahead(&edit,&paint,&clutter_paint,loaded.tile.as_ref()) {
         let tiles=if streaming.active_map.is_some() {
             let (mut tiles,mut errors)=streaming.edited_tiles(&edit,paint.as_mut(),&clutter_paint);
             zone_props::add_to_tiles(&streaming,&mut tiles,&mut errors,
@@ -1537,7 +1600,9 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 .find(|t| t.path == path).map(|t| t.raw_area.original.clone()));
             tiles
         } else if let (Some(area),Some(source))=(loaded.tile.as_ref(),edit.source.clone()) {
-            let composed=area_save::compose(area,&edit.changes(),paint.as_mut(),&clutter_paint)
+            let ready=streaming.ahead.take(&area_save::Ahead::key(&edit,&paint,&clutter_paint));
+            let composed=ready.map(|r|r.map(|(_,bytes,summary)|(bytes,summary)))
+                .unwrap_or_else(||area_save::compose(area,&edit.changes(),paint.as_mut(),&clutter_paint))
                 .and_then(|(bytes,mut summary)|{
                     let (bytes,with_props)=zone_props::compose_single(area,bytes,&loaded.props,
                         prop_scene.edit.removed(),&source,&|i|prop_scene.footprint(i))?;
@@ -1562,6 +1627,54 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             state.status=text;
         }
     }
+    if std::mem::take(&mut state.parat_save_dialog) {
+        if streaming.active_map.is_some() || loaded.tile.is_none() {
+            state.save_report=Some((false,"Open a single AREA tile first; zones cannot be saved as .ParaT yet.".into()));
+        } else if let Some(file)=rfd::FileDialog::new().set_title("Save as .ParaT")
+            .add_filter("ParaT tile", &["parat"]).set_file_name("tile.parat").save_file() {
+            state.parat_target=Some(file);
+            state.terrain_save_dialog=true;
+        }
+    }
+    if std::mem::take(&mut state.parat_new_map) {
+        if let Some(folder)=rfd::FileDialog::new()
+            .set_title("New map: create or choose an empty folder, for example World/Maps/MyMap").pick_folder() {
+            match parat::new_map(&folder) {
+                Ok(area)=>{
+                    paint.reload_library();
+                    state.area_standalone=true;
+                    state.terrain_view=0;
+                    state.area_path=area.to_string_lossy().into_owned();
+                    state.pending_load=Some(state.area_path.clone());
+                    state.status="New map. Add its textures with File > Own maps > Add texture...".into();
+                }
+                Err(error)=>state.save_report=Some((false,format!("No map created.\n\n{error}"))),
+            }
+        }
+    }
+    if std::mem::take(&mut state.parat_add_material) {
+        match own_materials::folder() {
+            None=>state.save_report=Some((false,"Open or create a .ParaT map folder first.".into())),
+            Some(folder)=>if let Some(albedo)=rfd::FileDialog::new()
+                .set_title("Colour texture (PNG, height in the alpha channel)")
+                .add_filter("PNG", &["png"]).pick_file() {
+                let normal=rfd::FileDialog::new().set_title("Normal map (PNG), or Cancel for none")
+                    .add_filter("PNG", &["png"]).pick_file();
+                match parat::add_material(&folder,&albedo,normal.as_deref()) {
+                    Ok(id)=>{
+                        paint.reload_library();
+                        state.status=format!("Texture added as material #{id}; pick it in Paint.");
+                    }
+                    Err(error)=>state.save_report=Some((false,format!("Not added.\n\n{error}"))),
+                }
+            }
+        }
+    }
+    if state.materials_window.show(ctx) {
+        paint.reload_library();
+        paint.rebuild_pending=true;
+        paint.reload_materials=true;
+    }
     let play=std::mem::take(&mut state.play_requested);
     let mut failed=false;
     // A single AREA is always written, a zone only where something was edited.
@@ -1577,7 +1690,9 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
         streaming.finish_stroke(&mut edit, &mut paint);
         let report=if streaming.active_map.is_some() {
             // Zone view: every tile that was edited, not only the one under the mouse.
+            let lagging=streaming.settle_zone(&mut edit);
             let (mut tiles,mut errors)=streaming.edited_tiles(&edit,paint.as_mut(),&clutter_paint);
+            errors.extend(lagging);
             let with_props=zone_props::add_to_tiles(&streaming,&mut tiles,&mut errors,
                 prop_scene.edit.removed(),&|i|prop_scene.footprint(i));
             state.zone_sky.add_to_tiles(&mut tiles,&mut errors);
@@ -1594,6 +1709,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 let report=save_zone_tiles(tiles,errors);
                 if report.is_ok() {
                     autosave.saved(&written);
+                    state.aids.note_saved(&written);
                 }
                 report
             };
@@ -1604,6 +1720,10 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 if let Err(error)=edit.save_layers(&|source|debug_client::mods_folder(source)
                     .zip(source.file_name()).map(|(folder,name)|folder.join(name))) {
                     text.push_str(&format!("\nNote: layers not saved: {error}"));
+                } else if let Some(folder)=streaming.active_map.as_ref().and_then(|m|m.tiles.values().next())
+                    .and_then(|tile|debug_client::mods_folder(tile))
+                    && let Err(error)=streaming.zone.save(&folder) {
+                    text.push_str(&format!("\nNote: zone layers not saved: {error}"));
                 }
                 text
             });
@@ -1613,7 +1733,12 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 // The same path the client uses, inside the game folder.
                 let game_file=debug_client::mods_folder(&source).zip(source.file_name())
                     .map(|(folder,name)|folder.join(name));
+                // A .ParaT working copy is saved in place; "Save as .ParaT" makes a new one.
+                let target=state.parat_target.take();
+                let link=target.clone().or_else(||parat::linked(&source));
                 let chosen=match game_file {
+                    _ if target.is_some()=>target.as_deref().map(|t|parat::work_area(t,&source)),
+                    _ if link.is_some()=>Some(source.clone()),
                     Some(file) if quick=>Some(file),
                     game_file=>{
                         let name=source.file_name().map(|n|n.to_string_lossy().into_owned())
@@ -1640,8 +1765,14 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                             let bytes=state.zone_sky.apply(&source,bytes,&mut summary)?;
                             let bytes=state.water_tool.apply(&source,bytes,&mut summary)?;
                             let bytes=state.data.apply(&source,bytes,&mut summary)?;
-                            area_save::write(&chosen,&bytes,debug_client::is_mod(&chosen))?;
-                            autosave.saved(&[(source.clone(),bytes.clone(),String::new())]);
+                            area_save::write(&chosen,&bytes,debug_client::is_mod(&chosen) || link.is_some())?;
+                            if let Some(file)=&link {
+                                parat::save(&chosen,file)?;
+                                summary.push_str(&format!("\n.ParaT: {}",file.display()));
+                            }
+                            let written=[(source.clone(),bytes.clone(),String::new())];
+                            autosave.saved(&written);
+                            state.aids.note_saved(&written);
                             if let Err(error)=edit.save_layers(&|_|Some(chosen.clone())) {
                                 summary.push_str(&format!("\nNote: layers not saved: {error}"));
                             }
@@ -1652,7 +1783,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                         })
                 })
             }
-            _=>Some(Err("No AREA is open. Use File > Open AREA or Open Zone, \
+            _=>Some(Err("No AREA is open. Use File > Open map or Open file, \
                 then paint or sculpt.".to_string())),
         }};
         if let Some(report)=report {
@@ -1661,6 +1792,11 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 Err(error)=>(false,format!("NOT saved.\n\n{error}")),
             };
             failed=!saved;
+            if saved {
+                state.saved_change=Some(history.serial);
+                state.sky_unsaved=false;
+                file_menu::note_saved(&mut state);
+            }
             state.status=text.replace('\n'," ");
             if saved && !play {
                 play::sync_in_background();
@@ -1674,6 +1810,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             failed=true;
         }
     }
+    file_menu::run(ctx,&mut state,&mut edit,&mut paint,&mut clutter_paint,&mut streaming,&mut loaded,&mut viewer,
+        &prop_scene,&client,&mut commands);
     if play && !failed {
         state.status=if play::game_is_running() {
             let line=teleport_line_for_view(&state,&streaming,&edit,&orbit,&client,None);
@@ -1753,61 +1891,19 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
     let new_path={
         let state_ref=state.as_mut();
         new_area::show(ctx,&mut state_ref.new_area_dialog,&mut state_ref.new_area_options,
-            client.index.as_ref(),&mut state_ref.zone_sky)
+            client.index.as_deref(),&mut state_ref.zone_sky)
     };
     if let Some((path,tiles))=new_path{
         // One tile opens alone, a grid streams like a real map.
-        state.area_standalone=tiles<=1;
         state.terrain_view=0; // visible native height preview without ClientData
-        state.area_path=path.to_string_lossy().into_owned();
-        state.pending_load=Some(state.area_path.clone());
+        state.file.ask(file_menu::Leave::Load{path:path.clone(),alone:tiles<=1});
         state.status=format!("Created AREA: {}. Loading terrain...",path.display());
         if debug_client::is_mod(&path) {
             // A new folder in the game folder becomes a world and reaches the server.
             play::sync_in_background();
         }
     }
-    if state.open_area_dialog {
-        // Native file picker works offline, too. Only asset resolution/zone
-        // streaming require a configured ClientData root.
-        state.open_area_dialog=false;
-        if let Some(file)=client.choose_area(&state.area_path) {
-            state.area_path=file.to_string_lossy().into_owned();
-            state.pending_load=Some(state.area_path.clone());
-        }
-    }
-    if state.open_model_dialog {
-        state.open_model_dialog = false;
-        if client.ready() {
-            let mut picker = rfd::FileDialog::new()
-                .set_title("Open WildStar M3/I3 model")
-                .add_filter("WildStar models", &["m3", "i3"]);
-            if let Some(root) = client.client_data_dir() { picker = picker.set_directory(root); }
-            if let Some(file) = picker.pick_file() {
-                state.pending_model_load = Some(file.to_string_lossy().into_owned());
-                state.replace_with_model = true;
-            }
-        } else {
-            client.settings_open = true;
-            state.status = "For M3/I3 assets, configure Settings > ClientData Settings...".into();
-        }
-    }
-    if state.open_area_path_dialog {
-        let mut open=true;
-        egui::Window::new("Open WildStar AREA – manual path")
-            .collapsible(false).resizable(true)
-            .default_pos(egui::pos2(220.,190.)).open(&mut open)
-            .show(ctx,|ui|{
-                ui.label("Original .area path:");
-                ui.add(egui::TextEdit::singleline(&mut state.area_path)
-                    .desired_width((ctx.content_rect().width()-60.).clamp(150.,485.)));
-                if ui.button("Load AREA").clicked() {
-                    state.pending_load=Some(state.area_path.clone());
-                    state.open_area_path_dialog=false;
-                }
-            });
-        if !open{state.open_area_path_dialog=false;}
-    }
+    if std::mem::take(&mut state.open_file_dialog) { file_menu::choose_file(&mut state,&mut client); }
     if state.open_custom_tip_dialog {
         state.open_custom_tip_dialog = false;
         let mut picker = rfd::FileDialog::new()
@@ -1832,8 +1928,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             }
         }
     }
-    zone_browser_dialog(ctx, &mut state, streaming.as_mut(), &client, orbit.as_mut(), &mut commands,
-        loaded.as_mut(), viewer.as_mut(), edit.as_mut(), paint.as_mut());
+    zone_browser_dialog(ctx, &mut state, streaming.as_mut(), &client);
     {
         // First run: check what is ready, and show the setup once if something is missing.
         static SETUP_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1922,12 +2017,14 @@ fn command(state: &mut ParaWorldState, name: &'static str) {
         "Dynamic Shadows" => state.shadow_preview_enabled = !state.shadow_preview_enabled,
         "Hide Shadows" => state.shadow_preview_enabled = false,
         "3D AREA View" => state.raw_view = true,
-        "Open Zone..." | "Open Zone (World Streaming)..." => {
+        "Open Zone..." => {
             state.open_zone_dialog = true;
         }
-        "Open AREA..." => state.open_area_dialog = true,
-        "Open Model (.m3/.i3)..." => state.open_model_dialog = true,
-        "Open AREA by path..." => state.open_area_path_dialog = true,
+        "Open file..." => state.open_file_dialog = true,
+        "Save as .ParaT..." => state.parat_save_dialog = true,
+        "New .ParaT map..." => state.parat_new_map = true,
+        "Add texture to .ParaT map..." => state.parat_add_material = true,
+        ".ParaT materials..." => state.materials_window.open = true,
         "Choose Client Root..." | "ClientData Settings..." => state.change_client_root = true,
         _ => {}
     }
@@ -1963,6 +2060,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                     state.stroke.release();
                     state.path_drag = None;
                     state.area.release(edit);
+                    state.points.release();
                     paint.end();
                     clutter_paint.end();
                 }
@@ -2007,6 +2105,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                             12 => terrain_edit::BrushMode::Pinch,
                             13 => terrain_edit::BrushMode::Smudge,
                             14 => terrain_edit::BrushMode::Plane,
+                            18 => terrain_edit::BrushMode::Strata,
                             _ => terrain_edit::BrushMode::Raise,
                         };
                         // Held keys of the sculpt brushes: Shift smooths, Ctrl lowers.
@@ -2020,6 +2119,9 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                         if (state.dock_tab == 3 && !state.water_tool.takes_clicks())
                             || (state.dock_tab == ui_shell::ZONE && state.zone_sky.page == zone_sky::Page::More && state.zone_content.places.active) {
                             // Props and places: clicks select and drag the gizmo, no terrain brush.
+                        } else if primary && state.points.dragging() {
+                            // Held points follow the pointer, also over the sky.
+                            if let Some(text) = state.points.drag_to(pointer.y) { state.status = text; }
                         } else if edit.is_ready()
                             && !state.water_tool.takes_clicks()
                             && state.dock_tab == 0
@@ -2088,6 +2190,8 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                 if let Some((Some(hit_coords), _)) = best_hit {
                                     // A running stroke keeps its tile; the neighbours get copies.
                                     if streaming.bound_tile != Some(hit_coords) && !edit.stroking() && !paint.stroking()
+                                        // Not in the frame in which a stroke was written back.
+                                        && !streaming.cross.tiles.values().any(|s| s.done)
                                         && (state.dock_tab != ui_shell::ZONE || primary) {
                                         edit.end_stroke();
                                         paint.end();
@@ -2255,6 +2359,25 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                         if response.clicked() {
                                             state.regions.add(hit);
                                         }
+                                    } else if state.dock_tab == 0 && state.mode == points::MODE && edit.is_ready() {
+                                        if primary && ui.input(|i| i.pointer.primary_pressed()) {
+                                            // Screen points a metre up takes there. Seen from above that is
+                                            // next to nothing, so a metre sideways limits it.
+                                            let on_screen = |p: Vec3| camera.world_to_viewport(transform, p).ok();
+                                            let span = |to: Vec3| on_screen(hit).zip(on_screen(hit + to))
+                                                .map_or(0.0, |(a, b)| a.distance(b));
+                                            let pixels = span(Vec3::Y).max(span(transform.right().as_vec3()) * 0.3)
+                                                * camera.target_scaling_factor().unwrap_or(orbit.ui_pixels_per_point)
+                                                / orbit.ui_pixels_per_point;
+                                            if let Some(reason) = state.points.press(world, pointer.y, pixels, shift, ctrl,
+                                                edit, paint, streaming) {
+                                                state.status = reason.into();
+                                            }
+                                        } else if primary && shift {
+                                            state.points.collect(world);
+                                        }
+                                        decal.show_ext(hit, state.points.radius.max(1.0), 0.0, 1.0, [1.0, 0.6, 0.2], false,
+                                            0, false, None);
                                     } else if state.dock_tab == 0 && matches!(state.mode, 16 | 17) {
                                         state.area.cursor = Some(world);
                                         if state.area.placing {
@@ -2296,7 +2419,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                             [1.0, 0.74, 0.24], false, 0, false, None);
                                     } else if state.dock_tab == 0 && sculpting(state.mode) && edit.is_ready() {
                                         // 3. Sculpt Tab
-                                        if primary && let Some(reason) = edit.layers.blocked() {
+                                        if primary && let Some(reason) = edit.blocked() {
                                             state.status = reason.to_string();
                                         }
                                         if !primary {
@@ -2314,6 +2437,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                             } else if mode == terrain_edit::BrushMode::Stamp {
                                                 state.stamp_ground = edit.surface_height_clamped(world).unwrap_or(0.0);
                                                 edit.begin_stroke(world);
+                                                streaming.mask_bound(edit, paint);
                                                 state.stamp_drag_start = Some(pointer);
                                                 state.stamp_drag_base = edit.options.stamp_height;
                                                 edit.stamp_drag(
@@ -2329,8 +2453,9 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                                     edit.set_clone_anchor(world);
                                                 }
                                                 edit.begin_stroke(world);
-                                                edit.mask_texture(&|id, at| paint.coverage(id, at));
-                                                if let Some(step) = state.stroke.advance(world, radius, dt) {
+                                                streaming.mask_bound(edit, paint);
+                                                for step in state.stroke.advance(world, radius, dt,
+                                                    patch::pace(mode, radius)) {
                                                     brush_profile::set_angle(edit.options.angle.to_radians() + step.turn);
                                                     let signed_power = if ctrl { -state.power } else { state.power };
                                                     edit.options.smudge = step.moved;
@@ -2346,7 +2471,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                                             power: signed_power, hardness: state.hardness,
                                                             falloff: state.falloff, dt: step.dt, mode,
                                                             shape: state.circle, tip: state.custom_tip };
-                                                        if restricted.is_none() && !edit.layers.blocked().is_some()
+                                                        if restricted.is_none() && !edit.blocked().is_some()
                                                             && streaming.brush_across(dab, edit, paint) {
                                                             continue;
                                                         }
@@ -2402,7 +2527,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                                 {
                                                     if paint.colors_ready() {
                                                         paint.begin();
-                                                        mask_paint(paint, edit);
+                                                        mask_paint(paint, edit, streaming);
                                                         let saved_mode = paint.color_mode;
                                                         // Ctrl takes the paint away again, Shift smooths.
                                                         if ctrl {
@@ -2431,7 +2556,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                                             "Texture #{id} is now the base of this tile; paint the next ones over it.");
                                                     }
                                                     paint.begin();
-                                                    mask_paint(paint, edit);
+                                                    mask_paint(paint, edit, streaming);
                                                     let signed_power = if shift || state.eraser {
                                                         -state.power.abs()
                                                     } else {
@@ -2454,6 +2579,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                             [0.27, 0.95, 0.53], false,
                                             state.circle, state.custom_tip, None,
                                         );
+                                        decal.faint = primary;
                                     } else if state.dock_tab == 2 {
                                         // 5. Clutter Tab
                                         if clutter_paint.ready() && state.clutter_brush_enabled && primary {
@@ -2746,7 +2872,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                     let scale = camera.target_scaling_factor().unwrap_or(ui_scale) / ui_scale;
                     let painter = ui.painter().with_clip_rect(rect);
                     state.zone_content.overlay(&painter, camera, camera_transform, scale);
-                    if let Some(index) = client.index.as_ref() {
+                    if let Some(index) = client.index.as_deref() {
                         let typing = ui.ctx().egui_wants_keyboard_input();
                         let (position, pressed, down, alt, shift, escape) = ui.input(|i| (i.pointer.latest_pos(),
                             i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.primary_down(),
@@ -2908,7 +3034,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                         egui::FontId::proportional(11.), egui::Color32::from_rgb(238, 233, 219));
                 } else if loaded.tile.is_none() && streaming.active_map.is_none() {
                     ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,
-                        "File > Open Zone... or Open AREA...",
+                        "File > Open map... or Open file...",
                         egui::FontId::proportional(15.),
                         egui::Color32::from_rgb(243,236,222));
                 }
@@ -2960,7 +3086,7 @@ fn area_inspector_panel(
                         &loaded.props,loaded.prop_issue.as_deref());
                 });
             } else {
-                ui.label("No AREA tile loaded. File -> Open AREA...");
+                ui.label("No AREA tile loaded. File > Open file...");
             }
         });
     state.area_inspector=opened;
@@ -3038,7 +3164,7 @@ fn dock_panels(
                 .show(ui, |ui| {
                     match state.dock_tab {
                         ui_shell::PAINT => {
-                            shaping_ui::masks(ui, edit, paint.selected_id);
+                            shaping_ui::masks(ui, edit, paint.selected_id, &mut state.aids.masks);
                             dock_paint(ui, state, loaded, client, paint)
                         }
                         ui_shell::CLUTTER => dock_clutter(ui, state, loaded, client, paint, clutter_paint, clutter_preview),
@@ -3078,7 +3204,7 @@ fn dock_panels(
                                     ui.separator();
                                     ui.collapsing("Regions", |ui| terrain_extras::regions_panel(ui, state));
                                     ui.collapsing("Minimap", |ui| {
-                                        if let Some(text) = minimap::button(ui, &state.area_path, client.index.as_ref(),
+                                        if let Some(text) = minimap::button(ui, &state.area_path, client.index.as_deref(),
                                             loaded.tile.as_ref().and_then(|t| t.cells[state.selected_cell.min(255)].as_ref())
                                                 .and_then(|c| c.zone_id_at(32, 32).or_else(|| c.zones().map(|z| z[0])))) {
                                             state.status = text;
@@ -3112,7 +3238,7 @@ fn zone_contents(ui: &mut egui::Ui, state: &mut ParaWorldState, loaded: &LoadedA
     };
     let map = path.as_deref().and_then(|p| p.parent()).and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    state.zone_content.panel(ui, zone, &map, client.index.as_ref(), debug_client::folder().as_deref());
+    state.zone_content.panel(ui, zone, &map, client.index.as_deref(), debug_client::folder().as_deref());
     if let Some(at) = state.zone_content.jump.take() {
         orbit.focus = at;
         orbit.distance = 60.0;
@@ -3187,7 +3313,7 @@ fn brush_locks(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
     }
     if painting && state.eraser { locks.push((7, "Eraser is on".into())); }
     if state.power.abs() < 0.01 { locks.push((8, "Strength is 0".into())); }
-    let blocked = if painting { None } else { edit.layers.blocked() };
+    let blocked = if painting { None } else { edit.blocked() };
     if locks.is_empty() && blocked.is_none() { return; }
     let mut release = Vec::new();
     egui::Frame::new().fill(egui::Color32::from_rgb(250, 205, 180)).inner_margin(5.0).corner_radius(3.0)
@@ -3317,23 +3443,27 @@ fn draw_tip_preview_box(ui: &mut egui::Ui, state: &mut ParaWorldState, fill_rgb:
 }
 
 /// Status names of the sculpt modes, in the order of their buttons and F keys.
-const SCULPT_TOOLS: [&str; 18] = ["Height Brush", "Smooth", "Flatten", "Noise", "Clone", "Stamp",
-    "Terrace", "Erode", "Path", "Rain", "Masks", "Sharpen", "Pinch", "Smudge", "Plane", "Protect", "Select", "Chunks"];
+const SCULPT_TOOLS: [&str; 20] = ["Height Brush", "Smooth", "Flatten", "Noise", "Clone", "Stamp",
+    "Terrace", "Erode", "Path", "Rain", "Masks", "Sharpen", "Pinch", "Smudge", "Plane", "Protect", "Select", "Chunks", "Strata", "Points"];
 /// Largest brush size; the radius is ten times this in metres.
 const MAX_BRUSH: f32 = 30.0;
 
 /// The sculpt modes that are brushes on the height grid.
 fn sculpting(mode: usize) -> bool {
-    mode <= 7 || mode == 9 || (11..=14).contains(&mode)
+    mode <= 7 || mode == 9 || (11..=14).contains(&mode) || mode == 18
 }
 
 /// Give a starting paint stroke the masks of the brush.
-fn mask_paint(paint: &mut terrain_paint::TerrainPaint, edit: &terrain_edit::TerrainEdit) {
+fn mask_paint(paint: &mut terrain_paint::TerrainPaint, edit: &terrain_edit::TerrainEdit,
+    streaming: &streaming::WorldStreaming) {
     if paint.mask.is_some() { return; }
     let masks = &edit.options.masks;
     let Some(grid) = edit.grid() else { return };
     let Some(mut mask) = masks.grid(&grid.heights, edit.origin) else { return };
     masks.with_texture(&mut mask, edit.origin, &|id, at| paint.coverage(id, at));
+    if masks.curve != shaping::Curve::Any {
+        masks.with_curve(&mut mask, edit.origin, &streaming.surroundings(edit, edit));
+    }
     paint.mask = Some(std::sync::Arc::new(mask));
 }
 
@@ -3361,6 +3491,7 @@ fn dock_sculpt(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
         state.status = format!("Sculpt Mode: {}", state.sculpt_tool);
     }
     ui.separator();
+    state.adjust.show(ui);
     sculpt_options(ui, state, edit, selected_texture);
     ui.separator();
     terrain_extras::panels(ui, state, edit);
@@ -3385,6 +3516,10 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
         }
         return;
     }
+    if state.mode == points::MODE {
+        points::panel(ui, &mut state.points, edit.options.masks.selection.len());
+        return;
+    }
     if state.mode == 10 {
         terrain_extras::masks_panel(ui, state);
         brush_common_controls(ui, state, 0.1, true);
@@ -3393,6 +3528,7 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
     if state.mode == 8 {
         dock_path(ui, edit);
         terrain_extras::river_panel(ui, &mut state.extras, edit.options.path.len());
+        terrain_extras::ridge_panel(ui, &mut state.extras, edit.options.path.len());
         return;
     }
     let current = brush_settings(state, edit);
@@ -3410,10 +3546,10 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Filter");
-                ui.radio_value(&mut options.smooth_reach, 1, "3 x 3");
-                ui.radio_value(&mut options.smooth_reach, 2, "5 x 5");
-                ui.radio_value(&mut options.smooth_reach, 3, "7 x 7");
-            });
+                ui.radio_value(&mut options.smooth_reach, 1, "Fine");
+                ui.radio_value(&mut options.smooth_reach, 2, "Medium");
+                ui.radio_value(&mut options.smooth_reach, 3, "Wide");
+            }).response.on_hover_text("How large the bumps are that Smooth takes away. Grows with the brush size.");
             let mut protect = options.smooth_limit.is_some();
             if ui.checkbox(&mut protect, "Preserve cliffs").changed() {
                 options.smooth_limit = protect.then_some(3.0);
@@ -3422,6 +3558,17 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
                 ui.add(egui::Slider::new(limit, 0.125..=64.0).logarithmic(true).suffix(" m").text("Height gap"))
                     .on_hover_text("Ignore neighbours at or beyond this height difference. Also applies to Shift smoothing.");
             }
+        }
+        18 => {
+            ui.separator();
+            let s = &mut options.strata;
+            ui.add(egui::Slider::new(&mut s.thickness, 2.0..=40.0).logarithmic(true).suffix(" m").text("Layer thickness"));
+            ui.add(egui::Slider::new(&mut s.relief, 0.1..=1.0).text("Relief"))
+                .on_hover_text("How far hard layers stand out.");
+            ui.add(egui::Slider::new(&mut s.dip, 0.0..=30.0).suffix("\u{b0}").fixed_decimals(0).text("Tilt"));
+            ui.add(egui::Slider::new(&mut s.towards, 0.0..=360.0).suffix("\u{b0}").fixed_decimals(0).text("Tilted towards"));
+            ui.add(egui::Slider::new(&mut s.slope, 0.0..=60.0).suffix("\u{b0}").fixed_decimals(0).text("Only steeper than"));
+            ui.small("Works rock layers out of steep slopes. The layers run on from stroke to stroke.");
         }
         9 => {
             ui.separator();
@@ -3505,7 +3652,7 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
         }
     }
     if state.mode != 15 {
-        shaping_ui::masks(ui, edit, selected_texture);
+        shaping_ui::masks(ui, edit, selected_texture, &mut state.aids.masks);
     }
     let focus = state.view_focus;
     let show_turn = state.mode != 5 && state.custom_tip;
@@ -3516,15 +3663,23 @@ fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terr
 
 /// The height layers of the active tile, the topmost first.
 fn dock_layers(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain_edit::TerrainEdit) {
-    let count = edit.layers.layers.len();
+    let count = edit.layers.own_count();
+    let foreign = edit.layers.layers.len() - count;
     let title = if count == 0 { "Layers".to_string() } else { format!("Layers ({count})") };
     // A tile that turns out to have layers opens the section by itself.
-    egui::CollapsingHeader::new(title).id_salt(("paraworld-layers", count > 0)).default_open(count > 0).show(ui, |ui| {
+    let used = count + foreign > 0 || edit.zone_target.is_some();
+    egui::CollapsingHeader::new(title).id_salt(("paraworld-layers", used)).default_open(used).show(ui, |ui| {
         if !edit.is_ready() {
             ui.small("Open a tile first.");
             return;
         }
-        let active = edit.layers.active;
+        zone_layers::panel(ui, &mut state.zone_layers, edit);
+        if !state.zone_layers.zone && foreign > 0 {
+            ui.small(format!("{foreign} zone layer(s) lie above: open the zone to change them."));
+        }
+        // A zone layer is chosen above.
+        let active = if edit.zone_target.is_some() { usize::MAX } else if edit.layers.active > count { 0 }
+            else { edit.layers.active };
         for i in (0..count).rev() {
             let layer = &edit.layers.layers[i];
             let (mut name, mut visible, mut opacity) = (layer.name.clone(), layer.visible, layer.opacity);
@@ -3556,7 +3711,7 @@ fn dock_layers(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
                     }
                 }
             });
-            if active == i + 1 && i < edit.layers.layers.len() {
+            if active == i + 1 && i < edit.layers.own_count() {
                 ui.horizontal(|ui| {
                     let slider = ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).text("Strength"));
                     if slider.changed() {
@@ -3570,11 +3725,12 @@ fn dock_layers(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
                 layer_options(ui, state, edit, i);
             }
         }
-        if count > 0 && ui.radio(active == 0, "Base terrain").clicked() {
+        if (count > 0 || edit.zone_target.is_some() || foreign > 0) && ui.radio(active == 0, "Base terrain").clicked() {
             edit.select_layer(0);
         }
         ui.horizontal(|ui| {
-            if ui.button("+ Sculpt layer").clicked() {
+            if ui.button("+ Sculpt layer").on_hover_text("A layer of this tile alone.").clicked() {
+                edit.zone_target = None;
                 edit.change_layers(true, |stack, heights, _| stack.add_sculpt(heights));
             }
             if count > 0 && ui.button("Flatten all").on_hover_text("Keep the ground, drop the layers").clicked() {
@@ -3582,7 +3738,7 @@ fn dock_layers(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
             }
         });
         if count > 0 {
-            ui.small("Layers belong to the active tile and are saved beside its .area file.");
+            ui.small("These layers belong to the active tile and are saved beside its .area file.");
         }
     });
 }
@@ -3615,7 +3771,12 @@ fn layer_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terra
         if ui.small_button("Mask from brush masks")
             .on_hover_text("The layer only shows where the slope, height, selection and protection masks allow.")
             .clicked() {
-            match edit.grid().and_then(|g| edit.options.masks.grid(&g.heights, edit.origin)) {
+            let masks = &edit.options.masks;
+            let mask = edit.grid().and_then(|g| masks.grid(&g.heights, edit.origin)).map(|mut mask| {
+                masks.with_curve(&mut mask, edit.origin, &edit.patch_with(masks.curve_margin()));
+                mask
+            });
+            match mask {
                 Some(mask) => edit.change_layers(true, |stack, _, _|
                     stack.layers[i].mask = Some(std::sync::Arc::new(mask))),
                 None => state.status = "Set a brush mask or select ground first.".into(),
@@ -4164,7 +4325,7 @@ fn dock_clutter(
     clutter_paint: &mut clutter_paint::ClutterPaint,
     preview: &mut clutter::ClutterPreview,
 ) {
-    let catalog = preview.ensure_catalog(&client.root_text, client.index.as_ref());
+    let catalog = preview.ensure_catalog(&client.root_text, client.index.as_deref());
     let tile = loaded.tile.as_ref();
     // 1. What to paint.
     ui.label(egui::RichText::new("What to paint").strong());
@@ -4173,7 +4334,7 @@ fn dock_clutter(
             ui.small("Click a preset, then paint in the 3D view. Numbers in brackets are the density.");
             let slots = tile_slots(paint, loaded);
             let present: Vec<bool> = area.cells.iter().map(Option::is_some).collect();
-            clutter_palette(ui, state, &slots, &present, cat, client.index.as_ref());
+            clutter_palette(ui, state, &slots, &present, cat, client.index.as_deref());
         }
         (None, _) => {
             ui.colored_label(egui::Color32::DARK_RED,
@@ -4373,7 +4534,7 @@ fn dock_objects(
     ui.label(egui::RichText::new("Props & M3/I3 Model Viewer").strong().size(10.5));
     ui.separator();
     let report = viewer.preview.as_ref().and_then(|preview| {
-        client.index.as_ref().map(|index| {
+        client.index.as_deref().map(|index| {
             client.prop_models.report(index, &preview.path)
         })
     }).unwrap_or_default();
@@ -4382,7 +4543,7 @@ fn dock_objects(
     let selected = prop_edit_state.selected.filter(|i| !prop_edit_state.is_removed(*i))
         .and_then(|i| props.iter().find(|p| p.index == i)).and_then(|p| p.model_path.as_deref())
         .map(|m| m.to_ascii_lowercase().replace('\\', "/"));
-    viewer.show(ui, client.index.as_ref(), &report, commands, &mut state.pending_model_load,
+    viewer.show(ui, client.index.as_deref(), &report, commands, &mut state.pending_model_load,
         thumbs, can_place, prop_edit_state.placement.model.as_deref(), selected.as_deref(), &mut place,
         &mut scatter);
     // A whole collection strewn by the scatter brush.
@@ -4459,7 +4620,7 @@ fn dock_objects(
                                     }
                                 }
                             });
-                            if let (Some(index), Some(path)) = (client.index.as_ref(), prop.model_path.as_deref()) {
+                            if let (Some(index), Some(path)) = (client.index.as_deref(), prop.model_path.as_deref()) {
                                 for line in client.prop_models.report(index, path) {
                                     ui.monospace(line);
                                 }
@@ -4638,6 +4799,7 @@ fn dock_terrain_render(
         "Macro-color RGB",
         "Bit 13 BC2 alpha (raw)",
         "Surface normals (world space)",
+        "Clay (light: Terrain > View aids)",
     ].iter().enumerate(){
         ui.radio_value(&mut state.tint.debug_mode,id as u32,*label);
     }
@@ -4742,19 +4904,13 @@ fn zone_browser_dialog(
     state: &mut ParaWorldState,
     streaming: &mut streaming::WorldStreaming,
     client: &client_data::ClientFiles,
-    orbit: &mut OrbitCamera,
-    commands: &mut Commands,
-    loaded: &mut LoadedArea,
-    viewer: &mut prop_viewer::PropViewer,
-    edit: &mut terrain_edit::TerrainEdit,
-    paint: &mut terrain_paint::TerrainPaint,
 ) {
     if !state.open_zone_dialog {
         return;
     }
     if !client.ready() {
         state.open_zone_dialog = false;
-        state.status = "World streaming requires Settings > ClientData Settings...".to_string();
+        state.status = "Maps need the client files: choose your WildStar folder in File > Settings".to_string();
         return;
     }
 
@@ -4763,7 +4919,7 @@ fn zone_browser_dialog(
     }
 
     let mut open = true;
-    egui::Window::new("Open WildStar Zone (World Streaming)")
+    egui::Window::new("Open map")
         .collapsible(false)
         .resizable(true)
         .default_size(egui::vec2(440.0, 520.0))
@@ -4789,42 +4945,15 @@ fn zone_browser_dialog(
                 .cloned()
                 .collect();
 
-            ui.label(egui::RichText::new(format!("Available Zones: {} (showing {})", streaming.available_maps.len(), matches.len())).size(9.).color(EDGE));
+            ui.label(egui::RichText::new(format!("Maps: {} (showing {})", streaming.available_maps.len(), matches.len())).size(9.).color(EDGE));
             ui.separator();
 
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                 for map_name in matches {
                     ui.horizontal(|ui| {
                         if ui.button(egui::RichText::new(&map_name).strong()).clicked() {
-                            let was_streaming = streaming.active_map.is_some();
-                            match streaming.open_map(&map_name, client, orbit, commands) {
-                                Ok(_) => {
-                                    // A zone and standalone model must not coexist in the viewport.
-                                    for entity in loaded.prop_entities.drain(..) {
-                                        if let Ok(mut e) = commands.get_entity(entity) { e.despawn(); }
-                                    }
-                                    if was_streaming {
-                                        loaded.mesh_entity = None;
-                                    } else if let Some(entity) = loaded.mesh_entity.take() {
-                                        if let Ok(mut e) = commands.get_entity(entity) { e.despawn(); }
-                                    }
-                                    if let Some(entity) = loaded.water_entity.take() {
-                                        if let Ok(mut e) = commands.get_entity(entity) { e.despawn(); }
-                                    }
-                                    loaded.tile = None;
-                                    loaded.props.clear();
-                                    loaded.preview_model = None;
-                                    viewer.clear_preview();
-                                    edit.reset();
-                                    paint.reset();
-                                    state.status = format!("Loaded zone {map_name}");
-                                    state.show_map = true;
-                                    state.open_zone_dialog = false;
-                                }
-                                Err(e) => {
-                                    state.status = format!("Failed to open {map_name}: {e}");
-                                }
-                            }
+                            state.file.ask(file_menu::Leave::Open(file_menu::Place::Zone(map_name.clone())));
+                            state.open_zone_dialog = false;
                         }
                     });
                 }

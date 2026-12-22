@@ -22,7 +22,7 @@ cargo build                      # first build takes several minutes (Bevy is bi
 cargo run                        # starts the editor with an empty view
 cargo run -- --area <file.area>  # starts it with one tile loaded
 cargo build --release            # optimised build: target\release\ParaWorldEditor.exe
-cargo test                       # about 180 tests run without any game files; 18 need a client and are #[ignore]d
+cargo test                       # more than 200 tests run without any game files; those that need a client are #[ignore]d
 cargo check                      # fastest way to see compile errors
 ```
 
@@ -77,8 +77,10 @@ setup checklist); you rarely need them by hand, but they are the way to check or
 | `ws_mods.py setup \| apply \| restore \| status` | The game copy: `setup` copies the original client (about 16 GB, once), `apply` packs the loose files (maps, tables, art) into the copy's archive, `restore` gives the copy its original content back. The original folder is only ever read. |
 | `register_world.py [--client <game folder>] [--template 191]` | Gives every map folder under `<game>/Map` a world row in `DB/World.tbl`, so the client and the server can enter it. Existing rows are never changed. |
 | `update_server_map.py` | Writes the terrain of loose `.area` tiles into the NexusForever map file (called by `server_sync.py`). |
-| `bezgelor_sync.py [--client <game folder>]` | The same job for Bezgelor: extracts the changed tables with Bezgelor's own extractor and writes `<Map>.bzt/.bzz` terrain for your own maps only (never for retail maps). |
-| `restart_server.py` | Restarts the private server so it reads the new data. NexusForever: only the world server. Bezgelor: its stop and start scripts (needs `bash`). |
+| `bezgelor_sync.py [--client <game folder>]` | The same job for Bezgelor: extracts the changed tables with Bezgelor's own extractor and writes `<Map>.bzt/.bzz` terrain. On a retail map the original tiles stay and your edited ones are laid over them. |
+| `bezgelor_server.py start \| stop \| restart \| ready \| status` | Starts and stops Bezgelor with its database. `ready` (what Play uses) starts it, or restarts it when its data is older than yours. It never stops a server you started by hand. |
+| `parat.py` | Converts between `.area` and `.ParaT` tiles; the editor calls it. |
+| `restart_server.py` | Restarts the private server so it reads the new data. NexusForever: only the world server. Bezgelor: through `bezgelor_server.py`. |
 | `check_sync.py [--client <game folder>] [--json\|--tsv]` | Read-only report: do client files, server files and the running world server agree? Each line is OK, WARN or FAIL. |
 | `paraworld_setup.py check \| copy \| bezgelor-data` | The setup checklist behind the editor's settings: what is ready, the 16 GB game copy, extracting Bezgelor's data. |
 | `server_config.py` | Reads `paraworld_server.json` (server kind and folder); used by the other tools. |

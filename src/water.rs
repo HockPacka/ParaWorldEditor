@@ -234,7 +234,7 @@ fn assign_materials(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
 ) {
-    let Some(index) = client.index.as_ref() else { return };
+    let Some(index) = client.index.as_deref() else { return };
     if cache.root != client.root_text {
         *cache = WaterCache { root: client.root_text.clone(), layers: load_layers(index).unwrap_or_default(),
             ..default() };

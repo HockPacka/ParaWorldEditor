@@ -285,18 +285,18 @@ pub fn update_preview(
         }
         if !state.clutter_preview_enabled{
             preview.status="Clutter debug instancing preview disabled.".into();
+        }else if state.clutter_native_mode {
+            // Drawn automatically by clutter_field.
+            preview.status="Clutter is drawn around the camera.".into();
         }else if let (Some(source),Some(grid),Some(index))=
-            (loaded.tile.as_ref(),edit.grid(),client.index.as_ref())
+            (loaded.tile.as_ref(),edit.grid(),client.index.as_deref())
         {
             // Reflect unsaved layer reassignment, Clutter mask/selector paint,
             // and sculpted terrain in the live instanced preview.
             let mut area=if paint.ready(){paint.preview_area(source)}
                 else{source.clone()};
             clutter_paint.apply_preview(&mut area);
-            if state.clutter_native_mode {
-                // Drawn automatically by clutter_field.
-                preview.status="Clutter is drawn around the camera.".into();
-            }else{
+            {
             let path=state.clutter_model_path.trim();
             let mut budget=1;
             match client.prop_models.load(

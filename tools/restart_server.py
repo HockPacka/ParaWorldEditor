@@ -4,16 +4,15 @@
   python tools/restart_server.py
 
 NexusForever: tools/restart_world_server.ps1 (only the world server; auth and sts keep running).
-Bezgelor: its scripts stop.sh and start-bg.sh (one Erlang VM runs auth, realm and world, so all of it
-restarts; a clean stop saves the players first). They are shell scripts: they need `bash` (Git Bash or
-WSL) on the path. Another way to restart it goes into paraworld_server.json:
+Bezgelor: bezgelor_server.py (one Erlang VM runs auth, realm and world, so all of it restarts; a clean
+stop saves the players first). Bezgelor's own stop.sh is not used: on Windows it finds no server and only
+stops the database. Another way to restart it goes into paraworld_server.json:
 
     {"kind": "bezgelor", "folder": "...", "restart": "wsl -e bash -c 'cd /mnt/d/x/bezgelor && ./scripts/stop.sh && ./scripts/start-bg.sh'"}
 
 The command runs in the server folder. The script returns when the world port (24000) answers.
 """
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -45,19 +44,13 @@ def wait_for_world(seconds=300):
 def bezgelor(folder):
     custom = server_config.config().get('restart')
     if custom:
-        steps = [custom]
-        shell = True
+        print('Running:', custom, flush=True)
+        if subprocess.run(custom, cwd=folder, shell=True).returncode:
+            raise SystemExit('The restart command failed: %s' % custom)
     else:
-        bash = shutil.which('bash')
-        if not bash:
-            raise SystemExit('Restart Bezgelor by hand: its scripts need bash (Git Bash or WSL). '
-                             'Or write a "restart" command into paraworld_server.json.')
-        steps = [[bash, 'scripts/stop.sh'], [bash, 'scripts/start-bg.sh']]
-        shell = False
-    for step in steps:
-        print('Running:', step if shell else ' '.join(step), flush=True)
-        if subprocess.run(step, cwd=folder, shell=shell).returncode:
-            raise SystemExit('The restart command failed: %s' % (step if shell else ' '.join(step)))
+        import bezgelor_server
+        bezgelor_server.stop()
+        bezgelor_server.start()
     print('Waiting for the world server on port %d ...' % WORLD_PORT, flush=True)
     if not wait_for_world():
         raise SystemExit('Bezgelor did not listen on port %d within 5 minutes.' % WORLD_PORT)

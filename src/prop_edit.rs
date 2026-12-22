@@ -532,7 +532,7 @@ impl PropScene<'_, '_> {
     fn spawn(&mut self, index: usize, model_path: Option<String>, pose: Pose, tint: u32) -> Entity {
         let transform = Transform {
             translation: pose.position, rotation: pose.rotation,
-            scale: Vec3::splat(pose.scale.clamp(0.1, 50.0)),
+            scale: Vec3::splat(pose.scale.clamp(0.05, 100.0)),
         };
         self.commands.spawn((transform, Visibility::Hidden, PropMarker { index, model_path },
             PropTint(tint), PendingPropModel)).id()
@@ -641,6 +641,13 @@ impl PropScene<'_, '_> {
         self.record(Change::Added(added));
         self.edit.placement.reroll();
         Some(count)
+    }
+
+    /// Put down models at given places as one undo step.
+    pub fn place_all(&mut self, props: &mut Vec<AreaProp>, poses: &[(String, Pose)], entities: &mut Vec<Entity>) -> Vec<usize> {
+        let added: Vec<usize> = poses.iter().map(|(model, pose)| self.place_one(props, model, *pose, entities)).collect();
+        self.record(Change::Added(added.clone()));
+        added
     }
 
     /// Append one new record for `model` and its entity.
@@ -757,7 +764,7 @@ impl PropScene<'_, '_> {
         if let Some(pose) = pose {
             transform.translation = pose.position;
             transform.rotation = pose.rotation;
-            transform.scale = Vec3::splat(pose.scale.clamp(0.1, 50.0));
+            transform.scale = Vec3::splat(pose.scale.clamp(0.05, 100.0));
         }
         if !pending {
             *visibility = if pose.is_some() { Visibility::Inherited } else { Visibility::Hidden };
@@ -789,7 +796,7 @@ impl PropScene<'_, '_> {
             if let Some((_, pose)) = poses.get(i) {
                 transform.translation = pose.position;
                 transform.rotation = pose.rotation;
-                transform.scale = Vec3::splat(pose.scale.clamp(0.1, 50.0));
+                transform.scale = Vec3::splat(pose.scale.clamp(0.05, 100.0));
             }
             if !pending {
                 *visibility = if poses.get(i).is_some() { Visibility::Inherited } else { Visibility::Hidden };

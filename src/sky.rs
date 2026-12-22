@@ -1002,7 +1002,7 @@ pub fn update_sky_lighting(
     mut ambient: ResMut<GlobalAmbientLight>,
     edit: Res<crate::terrain_edit::TerrainEdit>,
 ) {
-    let Some(index) = client.index.as_ref() else {
+    let Some(index) = client.index.as_deref() else {
         return;
     };
     let _ = sky_mgr.ensure_tables(index);

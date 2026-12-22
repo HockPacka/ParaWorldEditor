@@ -29,6 +29,12 @@ pub enum Measure {
 pub struct ViewAids {
     pub slope: bool,
     pub data: bool,
+    /// Raised and lowered ground since the last save.
+    pub change: bool,
+    /// Where the brush masks let brushes act.
+    pub masks: bool,
+    /// Heights of saved tiles; others are as they were opened.
+    pub saved: HashMap<PathBuf, std::sync::Arc<Vec<f32>>>,
     /// Grid spacing in metres, 0 for none.
     pub grid: u32,
     /// Height between contour lines in metres, 0 for none.
@@ -40,6 +46,15 @@ pub struct ViewAids {
 }
 
 impl ViewAids {
+    /// Compare with these files from now on.
+    pub fn note_saved(&mut self, tiles: &[(PathBuf, Vec<u8>, String)]) {
+        for (path, bytes, _) in tiles {
+            if let Ok(area) = RawArea::from_bytes(bytes.clone()) {
+                self.saved.insert(path.clone(), wildstar_formats::area::tile_heights(&area).heights.into());
+            }
+        }
+    }
+
     pub fn click(&mut self, hit: Vec3) {
         match self.measure {
             Measure::Ruler => {
@@ -68,19 +83,32 @@ pub fn slope_degrees(heights: &[f32], x: usize, z: usize) -> f32 {
     (dx * dx + dz * dz).sqrt().atan().to_degrees()
 }
 
-/// RGBA of the overlay, 0.5 m per texel.
+/// Orange for raised, blue for lowered ground; 10 m and more is strongest.
+fn change_colour(rise: f32) -> [u8; 4] {
+    // Less than half a height unit is rounding.
+    if rise.abs() < 0.0625 { return [0; 4]; }
+    let alpha = 50.0 + 160.0 * (rise.abs() / 10.0).min(1.0).sqrt();
+    let [r, g, b] = if rise > 0.0 { [255, 120, 0] } else { [0, 90, 255] };
+    [r, g, b, alpha as u8]
+}
+
+/// Value of a 257x257 grid at an overlay texel.
+fn between(grid: &[f32], x: usize, z: usize) -> f32 {
+    let (cx, cz) = ((x / 4).min(SIDE - 2), (z / 4).min(SIDE - 2));
+    let (u, v) = (x as f32 / 4.0 - cx as f32, z as f32 / 4.0 - cz as f32);
+    let h = |x: usize, z: usize| grid[z * SIDE + x];
+    let top = h(cx, cz) * (1.0 - u) + h(cx + 1, cz) * u;
+    let bottom = h(cx, cz + 1) * (1.0 - u) + h(cx + 1, cz + 1) * u;
+    top * (1.0 - v) + bottom * v
+}
+
+/// RGBA of the overlay, 0.5 m per texel. `rise` is the change since the last
+/// save, `reach` what the brush masks allow.
 fn paint_texture(zone: Option<u32>, aids: (bool, bool, u32, u32), heights: &[f32], area: &RawArea,
-    masks: &crate::shaping::Masks, centre: Vec2) -> Vec<u8> {
+    masks: &crate::shaping::Masks, centre: Vec2, rise: Option<&[f32]>, reach: Option<&[f32]>) -> Vec<u8> {
     let (slope, data, grid, contour) = aids;
     // Which band between two contour lines a texel lies in.
-    let band = |x: usize, z: usize| {
-        let (cx, cz) = ((x / 4).min(SIDE - 2), (z / 4).min(SIDE - 2));
-        let (u, v) = (x as f32 / 4.0 - cx as f32, z as f32 / 4.0 - cz as f32);
-        let h = |x: usize, z: usize| heights[z * SIDE + x];
-        let top = h(cx, cz) * (1.0 - u) + h(cx + 1, cz) * u;
-        let bottom = h(cx, cz + 1) * (1.0 - u) + h(cx + 1, cz + 1) * u;
-        ((top * (1.0 - v) + bottom * v) / contour as f32).floor() as i32
-    };
+    let band = |x: usize, z: usize| (between(heights, x, z) / contour as f32).floor() as i32;
     let mut out = vec![0u8; TEXELS * TEXELS * 4];
     for z in 0..TEXELS {
         for x in 0..TEXELS {
@@ -90,6 +118,14 @@ fn paint_texture(zone: Option<u32>, aids: (bool, bool, u32, u32), heights: &[f32
                 colour = if angle < WALKABLE { [40, 220, 60, 70] }
                     else if angle <= BLOCKED { [255, 210, 20, 140] }
                     else { [255, 30, 20, 160] };
+            }
+            if let Some(rise) = rise {
+                let changed = change_colour(between(rise, x, z));
+                if changed[3] > 0 { colour = changed; }
+            }
+            if let Some(reach) = reach {
+                let share = between(reach, x, z);
+                if share > 0.02 { colour = [30, 230, 90, (150.0 * share) as u8]; }
             }
             if data && let Some(cell) = area.cells[z / 64 * 16 + x / 64].as_ref() {
                 let flags = cell.zone_flag(x % 64, z % 64).unwrap_or(0);
@@ -156,7 +192,7 @@ fn overlay_mesh(heights: &[f32], present: &[bool], centre: Vec2) -> Mesh {
 }
 
 struct Shown {
-    signature: (bool, bool, u32, u32, u64, u64, u64, u64, Option<u32>),
+    signature: (bool, bool, u32, u32, u64, u64, u64, u64, Option<u32>, u64),
     entity: Entity,
 }
 
@@ -183,7 +219,7 @@ pub fn update_overlays(
     let shown_masks = !masks.protected.is_empty();
     let zone = state.zone_sky.overlay_zone();
     let data = if state.zone_sky.painting() { zone.is_some() } else { aids.data };
-    if aids.slope || data || aids.grid > 0 || aids.contour > 0 || shown_masks {
+    if aids.slope || aids.change || aids.masks || data || aids.grid > 0 || aids.contour > 0 || shown_masks {
         if streaming.active_map.is_some() {
             let focus = Vec2::new(orbit.focus.x, orbit.focus.z);
             for (coords, tile) in &streaming.loaded_tiles {
@@ -191,7 +227,7 @@ pub fn update_overlays(
                 let centre = Vec2::new(c[0], c[2]);
                 if (centre - focus).abs().max_element() > 600.0 { continue; }
                 let bound = streaming.bound_tile == Some(*coords) && edit.is_ready();
-                let revision = if bound { edit.revision } else { streaming.cross.serial };
+                let revision = if bound { edit.revision | 1 << 63 } else { streaming.cross.serial };
                 wanted.push((tile.path.clone(), centre, &tile.raw_area, None, revision));
                 if bound {
                     wanted.last_mut().unwrap().3 = edit.grid();
@@ -209,13 +245,35 @@ pub fn update_overlays(
     // Rebuilding waits for the stroke to end; one tile per frame.
     if edit.stroking() || state.data.stroking() { return; }
     for (path, centre, area, live, revision) in wanted {
+        let saved = aids.saved.get(&path).filter(|_| aids.change);
+        // What the two colourings depend on besides the ground.
+        let extra = if aids.masks { masks.signature() } else { 0 }
+            ^ if aids.change { saved.map_or(1, |s| s.as_ptr() as u64) } else { 0 };
         let signature = (aids.slope, data, aids.grid, aids.contour, revision, state.data.serial,
-            std::ptr::from_ref(area) as u64, masks.serial, zone);
+            std::ptr::from_ref(area) as u64, masks.serial, zone, extra);
         if shown.0.get(&path).is_some_and(|s| s.signature == signature) { continue; }
         let stored = streaming.loaded_tiles.values().find(|t| t.path == path)
             .and_then(|t| t.cached_heights.as_ref());
         let Some(grid) = live.as_ref().or(stored) else { continue };
-        let pixels = paint_texture(zone, (aids.slope, data, aids.grid, aids.contour), &grid.heights, area, masks, centre);
+        let rise = aids.change.then(|| {
+            let opened;
+            let old = match saved {
+                Some(saved) => saved.as_slice(),
+                None => { opened = wildstar_formats::area::tile_heights(area); opened.heights.as_slice() }
+            };
+            grid.heights.iter().zip(old).map(|(now, old)| now - old).collect::<Vec<f32>>()
+        });
+        let reach = if aids.masks { masks.grid(&grid.heights, centre) } else { None }.map(|mut reach| {
+            let corner = crate::area_ops::key(centre - Vec2::splat(256.0));
+            let margin = masks.curve_margin();
+            let mut ground = crate::patch::Patch::new((corner.0 - margin, corner.1 - margin),
+                SIDE + 2 * margin as usize);
+            streaming.read_patch(&mut ground, &edit);
+            masks.with_curve(&mut reach, centre, &ground);
+            reach
+        });
+        let pixels = paint_texture(zone, (aids.slope, data, aids.grid, aids.contour), &grid.heights, area, masks, centre,
+            rise.as_deref(), reach.as_deref());
         let image = images.add(Image::new(
             Extent3d { width: TEXELS as u32, height: TEXELS as u32, depth_or_array_layers: 1 },
             TextureDimension::D2, pixels, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD));
@@ -280,6 +338,13 @@ pub fn draw_measures(state: Res<crate::ParaWorldState>, mut gizmos: Gizmos) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_show_their_direction() {
+        assert_eq!(change_colour(0.0)[3], 0);
+        let (up, more, down) = (change_colour(1.0), change_colour(8.0), change_colour(-1.0));
+        assert!(up[0] > up[2] && down[2] > down[0] && more[3] > up[3]);
+    }
 
     #[test]
     fn slopes_and_the_ruler_measure_in_metres() {

@@ -781,6 +781,30 @@ fn build_report(index: &AssetIndex, path: &str) -> Vec<String> {
     out
 }
 
+fn bounds_of(kind: ModelKind, data: &[u8]) -> Result<([f32; 3], [f32; 3]), String> {
+    Ok(match kind {
+        ModelKind::M3 => {
+            let m = m3::read_m3(data)?;
+            (m.bounds_min, m.bounds_max)
+        }
+        ModelKind::I3 => {
+            if i3::is_sector(data) {
+                let m = i3::read_sector(data)?;
+                (m.bbox_min, m.bbox_max)
+            } else {
+                let m = i3::read_model(data)?;
+                (m.bbox_min, m.bbox_max)
+            }
+        }
+    })
+}
+
+/// Lowest and highest corner of a model at scale 1.
+pub fn model_bounds(index: &AssetIndex, path: &str) -> Result<([f32; 3], [f32; 3]), String> {
+    let kind = model_kind(path).ok_or("Not a .m3 or .i3 model")?;
+    bounds_of(kind, &read_asset(index, path).ok_or("Model not found")?)
+}
+
 /// Entity hierarchy and bounds of a standalone prop preview.
 /// The root is centered on the model bounds so orbiting the model stays in place.
 pub struct PreviewScene {
@@ -805,21 +829,7 @@ pub fn spawn_model_preview(
 ) -> Result<PreviewScene, String> {
     let kind = model_kind(path).ok_or("Select a .m3 or .i3 model")?;
     let data = read_asset(index, path).ok_or("Model not found in indexed ClientData or exceeds 64 MiB")?;
-    let (min, max) = match kind {
-        ModelKind::M3 => {
-            let m = m3::read_m3(&data)?;
-            (m.bounds_min, m.bounds_max)
-        }
-        ModelKind::I3 => {
-            if i3::is_sector(&data) {
-                let m = i3::read_sector(&data)?;
-                (m.bbox_min, m.bbox_max)
-            } else {
-                let m = i3::read_model(&data)?;
-                (m.bbox_min, m.bbox_max)
-            }
-        }
-    };
+    let (min, max) = bounds_of(kind, &data)?;
     let mut budget = 1;
     let model = cache.load(index, meshes, materials, layered_materials, images, path, &mut budget)
         .ok_or("Model has no drawable parts (or sector files could not be loaded)")?;
@@ -934,7 +944,7 @@ pub fn spawn_props(
         } else {
             Quat::IDENTITY
         };
-        let scale = Vec3::splat(prop.scale.clamp(0.1, 50.0));
+        let scale = Vec3::splat(prop.scale.clamp(0.05, 100.0));
         let transform = Transform { translation: pos, rotation: rot, scale };
         let marker = PropMarker { index: prop.index, model_path: prop.model_path.clone() };
         let tint = crate::prop_tint::PropTint(prop.tint);
@@ -983,7 +993,7 @@ pub fn resolve_deferred_props(
     mut pending:Query<(Entity,&PropMarker,&mut Visibility),With<PendingPropModel>>,
 ){
     if edit.stroking()||paint.stroking()||clutter_paint.stroking(){return;}
-    let Some(index)=client.index.as_ref() else{return;};
+    let Some(index)=client.index.as_deref() else{return;};
     let mut budget=MODEL_LOADS_PER_FRAME;
     for (entity,marker,mut visibility) in pending.iter_mut(){
         let Some(path)=marker.model_path.as_deref() else{

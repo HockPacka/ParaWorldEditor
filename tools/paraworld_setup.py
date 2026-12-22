@@ -78,14 +78,16 @@ def check():
     elif kind == 'bezgelor':
         line('OK', 'server', 'Private server (Bezgelor)', folder)
         repo, data, terrain = bezgelor_dirs(folder)
-        core = [n for n in ('creatures.json', 'quests.json', 'Spell4Effects.json') if not os.path.isfile(os.path.join(data, n))]
-        if not core:
+        import bezgelor_sync
+        core = bezgelor_sync.missing_core(data)
+        maps = bezgelor_sync.missing_terrain(terrain) if have_original else []
+        if not core and not maps:
             line('OK', 'bezgelor-data', 'Bezgelor game data', data)
         else:
+            what = ['the tables (%s)' % ', '.join(core)] if core else []
+            what += ['the terrain of %d maps' % len(maps)] if maps else []
             line('TODO', 'bezgelor-data', 'Bezgelor game data',
-                 'Not extracted yet (%s missing in %s). Extracts the tables from your client, a few minutes.' % (', '.join(core), data))
-        line('OK' if os.path.isdir(terrain) else 'WARN', 'bezgelor-terrain', 'Bezgelor terrain folder',
-             terrain if os.path.isdir(terrain) else terrain + ' (created with your first saved map)')
+                 'Missing: %s. Taken from your client, a few minutes. Goes to %s' % (' and '.join(what), os.path.dirname(data)))
     else:
         line('TODO', 'server', 'Private server', '%s is neither NexusForever nor Bezgelor.' % folder)
 
@@ -114,15 +116,19 @@ def bezgelor_data():
     original = ws_mods.ORIGINAL
     if not is_client(original):
         raise SystemExit('No original client: %s' % original)
+    import bezgelor_sync
     _, data, _ = bezgelor_dirs(folder)
     script = os.path.join(folder, 'tools', 'extract', 'extract_all.py')
     if not os.path.isfile(script):
         raise SystemExit('Not a Bezgelor checkout (no tools/extract/extract_all.py): %s' % folder)
-    os.makedirs(data, exist_ok=True)
-    print('Extracting the tables of %s into %s ...' % (original, data), flush=True)
-    result = subprocess.run([sys.executable, '-I', script, '--client-dir', os.path.join(original, 'Patch'), '--out', data], cwd=folder)
-    if result.returncode:
-        raise SystemExit('The extraction failed (exit %d).' % result.returncode)
+    if bezgelor_sync.missing_core(data):
+        os.makedirs(data, exist_ok=True)
+        print('Extracting the tables of %s into %s ...' % (original, data), flush=True)
+        result = subprocess.run([sys.executable, '-I', script, '--client-dir', os.path.join(original, 'Patch'), '--out', data], cwd=folder)
+        if result.returncode:
+            raise SystemExit('The extraction failed (exit %d).' % result.returncode)
+    if not bezgelor_sync.original_terrain():
+        raise SystemExit('The terrain of some maps failed.')
     print('Done.')
 
 

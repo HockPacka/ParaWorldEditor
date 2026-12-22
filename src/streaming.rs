@@ -32,6 +32,8 @@ pub struct TileLoadRequest {
     pub path: PathBuf,
     pub preview: usize,
     pub layer_index: usize,
+    /// Edited content that waits to be saved; read instead of the file.
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Cell-level sky and zone data for dynamic atmospheric and zone evaluation.
@@ -102,6 +104,9 @@ pub fn map_root(client_files: &ClientFiles, map_name: &str) -> Option<std::path:
     Some(client_files.client_data_dir()?.join("Map").join(map_name))
 }
 
+/// Path, AREA bytes and the summary of what went into them.
+pub type Composed = (PathBuf, Vec<u8>, String);
+
 #[derive(Resource)]
 #[allow(dead_code)]
 pub struct WorldStreaming {
@@ -114,6 +119,9 @@ pub struct WorldStreaming {
     pub camera_tile: Option<ZoneTileCoords>,
     pub bound_tile: Option<ZoneTileCoords>,
     pub cross: crate::cross_tile::CrossStroke,
+    /// Tiles whose edge may have to be lit anew, as a tile beside them was loaded.
+    pub joins: Vec<ZoneTileCoords>,
+    pub zone: crate::zone_layers::ZoneLayers,
     pub status_message: String,
     pub zone_browser_open: bool,
     pub available_maps: Vec<String>,
@@ -123,6 +131,10 @@ pub struct WorldStreaming {
     /// Path, bytes and the summary of what went into them.
     pub pending: HashMap<ZoneTileCoords, (PathBuf, Vec<u8>, String)>,
     pub edit_errors: HashMap<ZoneTileCoords, String>,
+    /// Tiles whose bytes for `pending` are still being put together on a thread.
+    composing: HashMap<ZoneTileCoords, thread::JoinHandle<Result<Composed, String>>>,
+    /// The bytes of the edited tile for the next autosave.
+    pub ahead: crate::area_save::Ahead,
     /// Props of all loaded tiles, the list the prop editor works on. A tile's own
     /// `props` stay as loaded.
     pub zone_props: Vec<AreaProp>,
@@ -156,8 +168,12 @@ impl Default for WorldStreaming {
             camera_tile: None,
             bound_tile: None,
             cross: Default::default(),
+            joins: Vec::new(),
+            zone: Default::default(),
             pending: HashMap::new(),
             edit_errors: HashMap::new(),
+            composing: HashMap::new(),
+            ahead: Default::default(),
             zone_props: Vec::new(),
             zone_entities: Vec::new(),
             prop_pinned: HashSet::new(),
@@ -175,6 +191,15 @@ impl Default for WorldStreaming {
             cached_layers: None,
             cached_index: None,
         }
+    }
+}
+
+fn compose_on(path: PathBuf, base: Vec<u8>, heights: &[(usize, usize, f32)],
+    paint: &mut crate::terrain_paint::TerrainPaint, clutter: &crate::clutter_paint::ClutterPaint)
+    -> Result<Composed, String> {
+    match RawArea::from_bytes(base).and_then(|area| crate::area_save::compose(&area, heights, paint, clutter)) {
+        Ok((bytes, summary)) => Ok((path, bytes, summary)),
+        Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
 
@@ -259,7 +284,7 @@ impl WorldStreaming {
         layers: &HashMap<u32, WorldLayer>,
         cache: &Mutex<TextureCache>,
     ) -> Result<TileBakedData, String> {
-        let area = RawArea::from_path(&req.path)
+        let area = req.bytes.clone().map_or_else(|| RawArea::from_path(&req.path), RawArea::from_bytes)
             .map_err(|e| format!("AREA parse error in {}: {e}", req.path.display()))?;
 
         // 1. Terrain Mesh (border/prop-only tiles may contain 0 heightmap blocks)
@@ -363,6 +388,7 @@ impl WorldStreaming {
     /// Clear all loaded tiles and despawn their entities.
     pub fn clear_all(&mut self, commands: &mut Commands) {
         self.pending.clear();
+        self.composing.clear();
         self.edit_errors.clear();
         self.zone_props.clear();
         self.prop_pinned.clear();
@@ -394,6 +420,7 @@ impl WorldStreaming {
         self.failed_tiles.clear();
         self.bound_tile = None;
         self.cross = Default::default();
+        self.zone = Default::default();
     }
 
     /// Scan and refresh the list of all available zones in ClientData/Map.
@@ -493,15 +520,14 @@ impl WorldStreaming {
         paint: &mut crate::terrain_paint::TerrainPaint,
         clutter_paint: &crate::clutter_paint::ClutterPaint,
     ) {
-        match self.compose_tile(coords, edit, paint, clutter_paint) {
-            Some(Ok((coords, tile))) => {
-                self.edit_errors.remove(&coords);
-                self.pending.insert(coords, tile);
-            }
-            Some(Err(error)) => {
-                self.edit_errors.insert(coords, error);
-            }
-            None => {}
+        // Later edits build on earlier ones.
+        self.settle_save(coords);
+        paint.end();
+        if let Some((path, base)) = self.compose_base(coords, edit, paint, clutter_paint) {
+            // Packing and checking takes a tenth of a second per tile.
+            let (heights, mut paint, clutter) = (edit.changes(), paint.export_copy(), clutter_paint.export_copy());
+            self.composing.insert(coords, thread::spawn(move ||
+                compose_on(path, base, &heights, &mut paint, &clutter)));
         }
         let Some(tile) = self.loaded_tiles.get_mut(&coords) else {
             return;
@@ -518,58 +544,106 @@ impl WorldStreaming {
                 tile.cached_heights = Some(grid);
             }
         }
-        if paint_dirty {
-            let mut weights = Vec::new();
-            paint.upload_splat_weights(&mut weights);
-            tile.splat_weights = Some(Arc::new(weights));
-            tile.splat_weight_overlay = paint.render_weight_overlay().map(Arc::new);
-            if paint.colors_ready() {
+        // Several megabytes each, side by side so that the end of a stroke does not show.
+        let paint = &*paint;
+        let old = Arc::clone(&tile.raw_area);
+        let (weights, overlay, tint, area) = thread::scope(|scope| {
+            let weights = scope.spawn(|| paint_dirty.then(|| {
+                let mut weights = Vec::new();
+                paint.upload_splat_weights(&mut weights);
+                Arc::new(weights)
+            }));
+            let overlay = scope.spawn(|| paint_dirty.then(|| paint.render_weight_overlay().map(Arc::new)));
+            let tint = scope.spawn(|| (paint_dirty && paint.colors_ready()).then(|| {
                 let mut tint = Vec::new();
-                paint.upload_splat_tint(&tile.raw_area, 0, &mut tint);
-                tile.splat_tint = Some(Arc::new(tint));
+                paint.upload_splat_tint(&old, 0, &mut tint);
+                Arc::new(tint)
+            }));
+            let area = (paint_dirty || clutter_dirty).then(|| {
+                let mut area = if paint_dirty { paint.preview_area(&old) } else { (*old).clone() };
+                if clutter_dirty {
+                    clutter_paint.apply_preview(&mut area);
+                }
+                Arc::new(area)
+            });
+            (weights.join().unwrap(), overlay.join().unwrap(), tint.join().unwrap(), area)
+        });
+        if weights.is_some() { tile.splat_weights = weights; }
+        if let Some(overlay) = overlay { tile.splat_weight_overlay = overlay; }
+        if tint.is_some() { tile.splat_tint = tint; }
+        if let Some(area) = area { tile.raw_area = area; }
+    }
+
+    /// Wait for the bytes of one tile and file them.
+    fn settle_save(&mut self, coords: ZoneTileCoords) {
+        let Some(job) = self.composing.remove(&coords) else { return };
+        match job.join().unwrap_or_else(|_| Err(format!("{}: packing the tile failed", coords.to_hex()))) {
+            Ok(tile) => {
+                self.edit_errors.remove(&coords);
+                self.pending.insert(coords, tile);
+            }
+            Err(error) => {
+                self.edit_errors.insert(coords, error);
             }
         }
-        if paint_dirty || clutter_dirty {
-            let mut area = (*tile.raw_area).clone();
-            if paint_dirty {
-                area = paint.preview_area(&area);
-            }
-            if clutter_dirty {
-                clutter_paint.apply_preview(&mut area);
-            }
-            tile.raw_area = Arc::new(area);
+    }
+
+    /// Wait until `pending` holds every tile that was left with edits.
+    pub fn settle_saves(&mut self) {
+        for coords in self.composing.keys().copied().collect::<Vec<_>>() {
+            self.settle_save(coords);
         }
+    }
+
+    /// Whether `edited_tiles` can answer without packing the edited tile first.
+    /// The first call starts that on a thread.
+    pub fn ready_ahead(&mut self, edit: &crate::terrain_edit::TerrainEdit, paint: &crate::terrain_paint::TerrainPaint,
+        clutter_paint: &crate::clutter_paint::ClutterPaint, open: Option<&RawArea>) -> bool {
+        if self.composing.values().any(|job| !job.is_finished()) { return false; }
+        self.settle_saves();
+        let key = crate::area_save::Ahead::key(edit, paint, clutter_paint);
+        if let Some(ready) = self.ahead.ready(&key) { return ready; }
+        let bytes = match self.bound_tile.filter(|_| self.active_map.is_some()) {
+            Some(coords) => self.compose_base(coords, edit, paint, clutter_paint),
+            None => open.filter(|_| edit.has_changes() || paint.dirty() || clutter_paint.dirty())
+                .map(|area| (PathBuf::new(), area.original.clone())),
+        };
+        let Some((path, base)) = bytes else { return true };
+        let (heights, mut paint, clutter) = (edit.changes(), paint.export_copy(), clutter_paint.export_copy());
+        self.ahead.start(key, move || compose_on(path, base, &heights, &mut paint, &clutter));
+        false
     }
 
     /// The bound tile with its unsaved edits as AREA bytes, built on what was
     /// collected for it earlier.
     fn compose_bound(
-        &self,
+        &mut self,
         edit: &crate::terrain_edit::TerrainEdit,
         paint: &mut crate::terrain_paint::TerrainPaint,
         clutter_paint: &crate::clutter_paint::ClutterPaint,
-    ) -> Option<Result<(ZoneTileCoords, (PathBuf, Vec<u8>, String)), String>> {
-        self.compose_tile(self.bound_tile?, edit, paint, clutter_paint)
+    ) -> Option<Result<(ZoneTileCoords, Composed), String>> {
+        let coords = self.bound_tile?;
+        let (path, base) = self.compose_base(coords, edit, paint, clutter_paint)?;
+        let composed = self.ahead.take(&crate::area_save::Ahead::key(edit, paint, clutter_paint))
+            .unwrap_or_else(|| compose_on(path, base, &edit.changes(), paint, clutter_paint));
+        Some(composed.map(|tile| (coords, tile)))
     }
 
-    fn compose_tile(
+    /// What the edits of a tile are written into; `None` without edits.
+    fn compose_base(
         &self,
         coords: ZoneTileCoords,
         edit: &crate::terrain_edit::TerrainEdit,
-        paint: &mut crate::terrain_paint::TerrainPaint,
+        paint: &crate::terrain_paint::TerrainPaint,
         clutter_paint: &crate::clutter_paint::ClutterPaint,
-    ) -> Option<Result<(ZoneTileCoords, (PathBuf, Vec<u8>, String)), String>> {
+    ) -> Option<(PathBuf, Vec<u8>)> {
         let tile = self.loaded_tiles.get(&coords)?;
         if !edit.has_changes() && !paint.dirty() && !clutter_paint.dirty() {
             return None;
         }
         let base = self.pending.get(&coords)
             .map_or_else(|| tile.raw_area.original.clone(), |(_, bytes, _)| bytes.clone());
-        let composed = RawArea::from_bytes(base).and_then(|area| {
-            crate::area_save::compose(&area, &edit.changes(), paint, clutter_paint)
-        });
-        Some(composed.map(|(bytes, summary)| (coords, (tile.path.clone(), bytes, summary)))
-            .map_err(|error| format!("{}: {error}", tile.path.display())))
+        Some((tile.path.clone(), base))
     }
 
     pub(crate) fn sky_cells(area: &RawArea) -> Vec<Option<CellSkyZoneData>> {
@@ -668,11 +742,12 @@ impl WorldStreaming {
     }
 
     pub fn edited_tiles(
-        &self,
+        &mut self,
         edit: &crate::terrain_edit::TerrainEdit,
         paint: &mut crate::terrain_paint::TerrainPaint,
         clutter_paint: &crate::clutter_paint::ClutterPaint,
     ) -> (Vec<(PathBuf, Vec<u8>, String)>, Vec<String>) {
+        self.settle_saves();
         let mut tiles = self.pending.clone();
         let mut failed = self.edit_errors.clone();
         match self.compose_bound(edit, paint, clutter_paint) {
@@ -715,6 +790,8 @@ impl WorldStreaming {
             return true;
         }
         self.save_active_edits(edit, paint, clutter_paint);
+        self.ahead = Default::default();
+        self.draw_left_tile(edit);
 
         let Some(tile) = self.loaded_tiles.get(&coords) else {
             return false;
@@ -723,7 +800,7 @@ impl WorldStreaming {
             return false;
         }
 
-        let area = (*tile.raw_area).clone();
+        let area = Arc::clone(&tile.raw_area);
         let world_center = coords.world_center();
         let origin = Vec2::new(world_center[0], world_center[2]);
 
@@ -752,8 +829,6 @@ impl WorldStreaming {
         edit.clone_anchor = prev_clone;
         edit.stamp_shape = prev_stamp_shape;
 
-        clutter_paint.load(&tile.path, &area, origin);
-
         let prev_selected_id = paint.selected_id;
         let prev_color = paint.color;
         let prev_color_mode = paint.color_mode;
@@ -762,16 +837,22 @@ impl WorldStreaming {
         let prev_query = paint.query.clone();
         let prev_page = paint.page;
 
-        if let Some(weights) = tile.splat_weights.as_deref() {
-            if paint.load(&area, weights, origin).is_ok() && paint.ready() {
-                paint.load_weight_overlay(tile.splat_weight_overlay.clone());
-                if let Some(tint) = tile.splat_tint.as_deref() {
-                    let _ = paint.load_colors(tint, &area);
+        // The three copies side by side: this happens while the mouse moves on.
+        let area = thread::scope(|scope| {
+            let copy = scope.spawn(|| (*area).clone());
+            scope.spawn(|| clutter_paint.load(&tile.path, &area, origin));
+            if let Some(weights) = tile.splat_weights.as_deref() {
+                if paint.load(&area, weights, origin).is_ok() && paint.ready() {
+                    paint.load_weight_overlay(tile.splat_weight_overlay.clone());
+                    if let Some(tint) = tile.splat_tint.as_deref() {
+                        let _ = paint.load_colors(tint, &area);
+                    }
                 }
+            } else {
+                paint.reset();
             }
-        } else {
-            paint.reset();
-        }
+            copy.join().unwrap()
+        });
         paint.rebuild_pending=tile.splat_rebuild_pending;
         if prev_selected_id.is_some() {
             paint.selected_id = prev_selected_id;
@@ -988,12 +1069,18 @@ pub fn update_world_streaming(
 
                 let prop_entities = if !baked.props.is_empty() {
                     props::spawn_props(&mut commands, &baked.props, &mut meshes, &mut materials, &mut layered_materials, &mut images,
-                        client.index.as_ref(), &client.prop_models)
+                        client.index.as_deref(), &client.prop_models)
                 } else {
                     Vec::new()
                 };
 
                 streaming.total_streamed_count += 1;
+                for (dx, dz) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (Some(z), Some(x)) = (baked.coords.z.checked_add_signed(dz), baked.coords.x.checked_add_signed(dx))
+                        else { continue };
+                    let near = ZoneTileCoords::new(z, x);
+                    if !streaming.joins.contains(&near) { streaming.joins.push(near); }
+                }
                 streaming.zone_props.extend(baked.props.iter().cloned());
                 streaming.loaded_tiles.insert(
                     baked.coords,
@@ -1036,6 +1123,9 @@ pub fn update_world_streaming(
     let cam_tile = ZoneTileCoords::from_world_pos(cam_origin.x, cam_origin.z);
     streaming.camera_tile = Some(cam_tile);
 
+    let finished: Vec<_> = streaming.composing.iter().filter(|(_, job)| job.is_finished()).map(|(c, _)| *c).collect();
+    for coords in finished { streaming.settle_save(coords); }
+
     // 3. Unload tiles outside (radius + hysteresis)
     let max_dist = streaming.streaming_radius + streaming.unload_hysteresis;
     let tiles_to_unload: Vec<ZoneTileCoords> = streaming
@@ -1045,6 +1135,7 @@ pub fn update_world_streaming(
         .filter(|coords| coords.chebyshev_distance(&cam_tile) > max_dist
             && streaming.bound_tile != Some(**coords)
             && !streaming.pending.contains_key(*coords)
+            && !streaming.composing.contains_key(*coords)
             && !streaming.prop_pinned.contains(*coords))
         .copied()
         .collect();
@@ -1092,12 +1183,15 @@ pub fn update_world_streaming(
     if let Some(sender) = streaming.sender.clone() {
         for coords in missing.into_iter().take(12) {
             if let Some(path) = discovery.tiles.get(&coords) {
+                streaming.settle_save(coords);
+                let bytes = streaming.pending.get(&coords).map(|(_, bytes, _)| bytes.clone());
                 streaming.in_flight.insert(coords);
                 let _ = sender.send(TileLoadRequest {
                     coords,
                     path: path.clone(),
                     preview: state.terrain_view,
                     layer_index: state.texture_index,
+                    bytes,
                 });
             }
         }
@@ -1354,5 +1448,62 @@ mod zone_save_tests {
         }
         let both = tiles.iter().find(|(p, _, _)| p.ends_with("Eastern.3647.area")).unwrap();
         assert!(both.1 != original);
+    }
+
+    /// `cargo test -- --ignored --nocapture painting_costs`: what a texture stroke costs on real tiles.
+    #[test]
+    #[ignore]
+    fn painting_costs() {
+        use wildstar_formats::assets::{AssetIndex, AssetRoots};
+        let client = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../WildStar/Client64");
+        let index = AssetIndex::build(AssetRoots::discover(&client.canonicalize().unwrap()).unwrap());
+        fn time<T>(name: &str, work: impl FnOnce() -> T) -> T {
+            let start = std::time::Instant::now();
+            let out = work();
+            println!("{name}: {:.1} ms", start.elapsed().as_secs_f32() * 1000.0);
+            out
+        }
+        let path = index.resolve("map/eastern/eastern.3848.area").unwrap().path.clone();
+        let area = RawArea::from_path(&path).unwrap();
+        let data = time("full bake of the tile", || crate::terrain_material::bake(&area, &index)).unwrap().splat.unwrap();
+        println!("{} textures", data.layer_count);
+        let coords = ZoneTileCoords::from_world_pos(0.0, 0.0);
+        let origin = crate::cross_tile::origin_of(coords);
+        let mut t = tile(coords, "x.area");
+        t.path = path;
+        t.splat_tint = data.tint.data.clone().map(Arc::new);
+        t.splat_weights = Some(Arc::new(data.authoring_weights));
+        t.cached_heights = Some(wildstar_formats::area::tile_heights(&area));
+        t.raw_area = Arc::new(area);
+        let mut streaming = WorldStreaming::default();
+        streaming.loaded_tiles.insert(coords, t);
+        let mut edit = crate::terrain_edit::TerrainEdit::default();
+        let clutter = crate::clutter_paint::ClutterPaint::default();
+        let paint = crate::terrain_paint::TerrainPaint::default();
+        let mut space = time("working copy of a neighbour", || streaming.workspace(coords, &mut edit, &paint)).unwrap();
+        let paint = &mut space.paint;
+        let id = paint.slots.iter().flatten().copied().find(|&id| id != 0).unwrap();
+        time("begin", || paint.begin());
+        for radius in [8.0, 30.0, 80.0] {
+            time(&format!("dab r={radius}"), || paint.brush_ext(origin, id, radius, 1.0, 0.6, 0.5, 0.016, None, 0, false));
+        }
+        time("weights for the GPU", || paint.streamed_overlay(Some(coords), &streaming, &crate::terrain_paint::TerrainPaint::default()));
+        time("tint for the GPU", || paint.upload_splat_tint(&streaming.loaded_tiles[&coords].raw_area, 0, &mut Vec::new()));
+        time("end", || paint.end());
+        time("dirty", || paint.dirty());
+        time("preview area", || paint.preview_area(&streaming.loaded_tiles[&coords].raw_area));
+        let raw = streaming.loaded_tiles[&coords].raw_area.clone();
+        let base = time("  parse", || RawArea::from_bytes(raw.original.clone())).unwrap();
+        let (patches, cells) = time("  texture blocks", || paint.native_texture_edits(&base)).unwrap();
+        println!("  {cells} cells, {} patches, {} bytes", patches.len(), raw.original.len());
+        time("  colour blocks", || paint.native_color_edits(&base)).unwrap();
+        time("  write blocks", || base.with_cell_block_changes(&patches)).unwrap();
+        time("  whole build", || paint.build_native_bytes(&base, &[])).unwrap();
+        time("copy for the thread", || paint.export_copy());
+        time("overlay", || paint.render_weight_overlay());
+        time("end of the stroke: save tile", || streaming.save_tile(coords, &space.edit, &mut space.paint, &clutter));
+        time("  waiting for its bytes", || streaming.settle_saves());
+        assert!(streaming.pending.contains_key(&coords), "{:?}", streaming.edit_errors);
+        time("edited tiles (autosave)", || streaming.edited_tiles(&edit, &mut space.paint, &clutter));
     }
 }

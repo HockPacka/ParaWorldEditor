@@ -92,6 +92,18 @@ pub enum Blend {
     LowerOnly,
 }
 
+impl Blend {
+    fn of(self, offset: f32) -> f32 {
+        match self {
+            Blend::Add => offset,
+            Blend::RaiseOnly => offset.max(0.0),
+            Blend::LowerOnly => offset.min(0.0),
+        }
+    }
+}
+
+fn layer_name(count: usize) -> String { format!("Layer {}", count + 1) }
+
 #[derive(Clone)]
 pub struct Layer {
     pub name: String,
@@ -102,9 +114,17 @@ pub struct Layer {
     pub blend: Blend,
     /// Share of the layer per vertex; `None` is everywhere.
     pub mask: Option<Arc<Vec<f32>>>,
+    /// Id of the zone layer this is a part of, 0 for a layer of this tile alone.
+    /// Zone layers are sculpt layers and lie above all others.
+    pub zone: u64,
 }
 
 impl Layer {
+    /// A sculpt layer that changes nothing.
+    pub fn is_flat(&self) -> bool {
+        matches!(&self.kind, Kind::Sculpt(offsets) if offsets.iter().all(|&o| o == 0.0))
+    }
+
     fn weight(&self, i: usize) -> f32 {
         self.opacity * self.mask.as_ref().map_or(1.0, |m| m[i])
     }
@@ -121,6 +141,24 @@ pub struct LayerStack {
 }
 
 impl LayerStack {
+    /// Whether only brush strokes lie between the two: no layer was added,
+    /// removed or set differently.
+    pub fn same_setup(&self, other: &Self) -> bool {
+        self.layers.len() == other.layers.len() && self.layers.iter().zip(&other.layers).all(|(a, b)|
+            a.zone == b.zone && a.visible == b.visible && a.opacity == b.opacity && a.blend == b.blend
+                && match (&a.mask, &b.mask) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+                && match (&a.kind, &b.kind) {
+                    (Kind::Sculpt(_), Kind::Sculpt(_)) => true,
+                    (Kind::Path { raster: a, .. }, Kind::Path { raster: b, .. }) => Arc::ptr_eq(a, b),
+                    (Kind::Generator { offsets: a, .. }, Kind::Generator { offsets: b, .. }) => Arc::ptr_eq(a, b),
+                    _ => false,
+                })
+    }
+
     /// Without layers the brushes work on the heights directly.
     pub fn is_empty(&self) -> bool { self.layers.is_empty() }
 
@@ -132,9 +170,65 @@ impl LayerStack {
     }
 
     fn push(&mut self, name: String, kind: Kind) {
-        self.layers.push(Layer { name, visible: true, opacity: 1.0, kind, locked: false,
-            blend: Blend::Add, mask: None });
-        self.active = self.layers.len();
+        let at = self.own_count();
+        self.layers.insert(at, Layer { name, visible: true, opacity: 1.0, kind, locked: false,
+            blend: Blend::Add, mask: None, zone: 0 });
+        self.active = at + 1;
+    }
+
+    /// How many layers belong to this tile alone. Those of the zone follow.
+    pub fn own_count(&self) -> usize {
+        self.layers.iter().position(|l| l.zone != 0).unwrap_or(self.layers.len())
+    }
+
+    /// Brush into this tile's part of a zone layer, which is made if it is missing.
+    pub fn choose_zone(&mut self, layer: &crate::zone_layers::ZoneLayer, heights: &[f32]) {
+        let index = match self.layers.iter().position(|l| l.zone == layer.id) {
+            Some(index) => index,
+            None => {
+                self.begin(heights);
+                self.layers.push(Layer { name: String::new(), visible: layer.visible, opacity: layer.opacity,
+                    kind: Kind::Sculpt(Arc::new(vec![0.0; COUNT])), locked: false, blend: layer.blend, mask: None,
+                    zone: layer.id });
+                self.layers.len() - 1
+            }
+        };
+        self.layers[index].name.clone_from(&layer.name);
+        self.layers[index].locked = layer.locked;
+        self.active = index + 1;
+    }
+
+    /// Drop a zone layer but keep its shape in what lies below the zone layers.
+    pub fn bake(&mut self, index: usize) {
+        let Some(layer) = self.layers.get(index).filter(|l| l.zone != 0) else { return };
+        if !layer.visible { return self.remove(index); }
+        let Kind::Sculpt(offsets) = &layer.kind else { return };
+        let rise: Vec<f32> = (0..COUNT).map(|i| layer.blend.of(offsets[i]) * layer.weight(i)).collect();
+        self.remove(index);
+        let own = self.own_count();
+        if own == 0 {
+            for (base, add) in Arc::make_mut(&mut self.base).iter_mut().zip(&rise) { *base += add; }
+            return;
+        }
+        if !self.takes_in(own - 1) {
+            let active = self.active;
+            self.push(layer_name(own), Kind::Sculpt(Arc::new(rise)));
+            self.active = if active > own { active + 1 } else { active };
+            return;
+        }
+        let below = &mut self.layers[own - 1];
+        let opacity = below.opacity;
+        if let Kind::Sculpt(offsets) = &mut below.kind {
+            for (offset, add) in Arc::make_mut(offsets).iter_mut().zip(&rise) { *offset += add / opacity; }
+        }
+    }
+
+    /// Put the layers of this tile into its ground; those of the zone stay.
+    pub fn flatten_own(&mut self) {
+        let own = self.own_count();
+        self.base = Arc::new((0..COUNT).map(|i| self.height_of(own, i)).collect());
+        self.layers.drain(..own);
+        self.active = self.active.saturating_sub(own);
     }
 
     pub fn add_generator(&mut self, heights: &[f32], shape: GeneratorShape, origin: Vec2) {
@@ -175,7 +269,7 @@ impl LayerStack {
     }
 
     pub fn duplicate(&mut self, index: usize) {
-        let Some(layer) = self.layers.get(index) else { return };
+        let Some(layer) = self.layers.get(index).filter(|l| l.zone == 0) else { return };
         let mut copy = layer.clone();
         copy.name = format!("{} copy", copy.name);
         copy.locked = false;
@@ -185,7 +279,7 @@ impl LayerStack {
 
     pub fn add_sculpt(&mut self, heights: &[f32]) {
         self.begin(heights);
-        let name = format!("Layer {}", self.layers.len() + 1);
+        let name = layer_name(self.own_count());
         self.push(name, Kind::Sculpt(Arc::new(vec![0.0; COUNT])));
     }
 
@@ -221,7 +315,8 @@ impl LayerStack {
     /// Swap with the neighbour above (`up`) or below.
     pub fn shift(&mut self, index: usize, up: bool) {
         let other = if up { index + 1 } else { index.wrapping_sub(1) };
-        if index >= self.layers.len() || other >= self.layers.len() { return; }
+        let own = self.own_count();
+        if index >= own || other >= own { return; }
         self.layers.swap(index, other);
         if self.active == index + 1 { self.active = other + 1; }
         else if self.active == other + 1 { self.active = index + 1; }
@@ -229,11 +324,15 @@ impl LayerStack {
 
     /// The layer below can take another one in: it is the base or a sculpt layer.
     pub fn can_merge(&self, index: usize) -> bool {
-        index < self.layers.len() && self.layers[index].visible && !self.layers[index].locked && (index == 0 || {
-            let below = &self.layers[index - 1];
-            matches!(below.kind, Kind::Sculpt(_)) && below.visible && below.opacity >= 0.05
-                && !below.locked && below.blend == Blend::Add && below.mask.is_none()
-        })
+        index < self.layers.len() && self.layers[index].visible && !self.layers[index].locked && self.layers[index].zone == 0
+            && (index == 0 || self.takes_in(index - 1))
+    }
+
+    /// Whether the shape of another layer can be added to this one.
+    fn takes_in(&self, index: usize) -> bool {
+        let below = &self.layers[index];
+        matches!(below.kind, Kind::Sculpt(_)) && below.visible && below.opacity >= 0.05
+            && !below.locked && below.blend == Blend::Add && below.mask.is_none()
     }
 
     pub fn merge_down(&mut self, index: usize) {
@@ -259,12 +358,7 @@ impl LayerStack {
         for layer in self.layers[..count].iter().filter(|l| l.visible) {
             match &layer.kind {
                 Kind::Sculpt(offsets) | Kind::Generator { offsets, .. } => {
-                    let rise = match layer.blend {
-                        Blend::Add => offsets[i],
-                        Blend::RaiseOnly => offsets[i].max(0.0),
-                        Blend::LowerOnly => offsets[i].min(0.0),
-                    };
-                    height += rise * layer.weight(i);
+                    height += layer.blend.of(offsets[i]) * layer.weight(i);
                 }
                 Kind::Path { raster, .. } => {
                     let [weight, target] = raster[i];
@@ -339,7 +433,7 @@ impl LayerStack {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
-        out.extend(2u32.to_le_bytes());
+        out.extend(3u32.to_le_bytes());
         let floats = |out: &mut Vec<u8>, values: &[f32]| values.iter().for_each(|v| out.extend(v.to_le_bytes()));
         floats(&mut out, &self.base);
         out.extend((self.layers.len() as u32).to_le_bytes());
@@ -351,6 +445,7 @@ impl LayerStack {
             floats(&mut out, &[layer.opacity]);
             out.push(layer.locked as u8);
             out.push(layer.blend as u8);
+            out.extend(layer.zone.to_le_bytes());
             out.push(layer.mask.is_some() as u8);
             if let Some(mask) = &layer.mask { floats(&mut out, mask); }
             match &layer.kind {
@@ -404,7 +499,7 @@ impl LayerStack {
         }
         if take(4)? != MAGIC { return None; }
         let version = number!();
-        if !(1..=2).contains(&version) { return None; }
+        if !(1..=3).contains(&version) { return None; }
         let base = Arc::new(floats!(COUNT));
         let (count, active) = (number!(), number!());
         if count > 256 || active > count { return None; }
@@ -414,10 +509,11 @@ impl LayerStack {
             let name = String::from_utf8(take(length)?.to_vec()).ok()?;
             let visible = take(1)?[0] != 0;
             let opacity = floats!(1)[0];
-            let (mut locked, mut blend, mut mask) = (false, Blend::Add, None);
+            let (mut locked, mut blend, mut mask, mut zone) = (false, Blend::Add, None, 0);
             if version >= 2 {
                 locked = take(1)?[0] != 0;
                 blend = *[Blend::Add, Blend::RaiseOnly, Blend::LowerOnly].get(take(1)?[0] as usize)?;
+                if version >= 3 { zone = u64::from_le_bytes(take(8)?.try_into().ok()?); }
                 if take(1)?[0] != 0 { mask = Some(Arc::new(floats!(COUNT))); }
             }
             let kind = match take(1)?[0] {
@@ -450,7 +546,7 @@ impl LayerStack {
                 }
                 _ => return None,
             };
-            layers.push(Layer { name, visible, opacity, kind, locked, blend, mask });
+            layers.push(Layer { name, visible, opacity, kind, locked, blend, mask, zone });
         }
         Some(Self { base, layers, active })
     }

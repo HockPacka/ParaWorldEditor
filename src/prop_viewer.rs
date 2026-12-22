@@ -335,7 +335,7 @@ impl PropViewer {
             if ui.small_button(">").clicked() && self.page + 1 < pages { self.page += 1; }
         });
         ui.small(if can_place { "Click a picture, then click on the ground. Right-click: collections." }
-            else { "Click: show large. Placing needs a single AREA (Open AREA), not a streamed zone." });
+            else { "Click: show large. Placing needs a single tile (File > Edit this tile alone), not a streamed map." });
         let start = self.page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(total);
         let start = start.min(end);

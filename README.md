@@ -69,6 +69,7 @@ engine, so they can be used by other tools too.
 | `.i3` / `.dgn` | Structures and dungeon kits with their dressing | yes | no |
 | `.tex` | Textures (including WildStar's own JPEG variants) | yes | no |
 | `.sky` | Sky, fog, ambient light, clouds, sky models | yes | no |
+| `.ParaT` | Our own terrain tile format for maps outside WildStar, with your own textures (new, still changing) | yes | yes |
 
 The format descriptions we worked out are in [docs/](docs/): [area](docs/area_format.md), [i3 and dgn](docs/i3_dgn_format.md),
 [m3](docs/m3_format_spec.md) with its [materials](docs/m3_materials.md), [animation](docs/m3_animation_format.md),
@@ -78,10 +79,13 @@ The format descriptions we worked out are in [docs/](docs/): [area](docs/area_fo
 
 **Terrain sculpting**
 * Raise, smooth, flatten, plane, noise, clone, stamp, terrace, erode, rain, sharpen, pinch, smudge
+* Water erosion, ridges, rock strata and rivers that follow the ground downhill
+* Pull single points or whole areas of the ground with a soft falloff; change the last stroke afterwards
 * Path, ramp and river tools; holes; protection masks (by slope, height or texture)
 * Combine modes (add, raise only, carve only, soft merge), slope limit and minimum / maximum height limits
 * Falloff curves, custom brush tips, symmetry, stroke spacing, brush presets
-* Selections, chunk copy and paste, height layers
+* Selections, chunk copy and paste, height layers for one tile or the whole zone
+* Copy a piece of ground with textures, colour and objects and place it elsewhere, also on another map
 * Brushes work across tile borders; new empty tiles can be made (`docs/editor/README_NEW_AREA.md`)
 
 **Painting**
@@ -94,11 +98,14 @@ The format descriptions we worked out are in [docs/](docs/): [area](docs/area_fo
 **Objects and world**
 * A model library with previews and your own collections
 * Place, move, rotate and scale props with a gizmo; multi select; duplicate; snap to the ground
-* Water bodies, creature spawns and zone music
+* Water bodies and zone music
+* NPCs: pick a creature, click the ground, saved at once for NexusForever or Bezgelor
 * Zones and sub-zones: paint their borders on the terrain, assign sky and sound kit, edit places (`WorldLocation2`), regions and the minimap
 * Zone contents (quests, events, lore and more) are listed and shown in the world
 
 **Workflow**
+* File menu for new maps, opening maps and tiles, and settings
+* **AI clients** can work in the open zone through a built-in MCP server (off by default, see [Using the editor from an AI client](#using-the-editor-from-an-ai-client-mcp))
 * One undo history for all tools (`Ctrl+Z` / `Ctrl+Y`) and autosave of tiles
 * Pen pressure for size and strength, where the tablet reports it
 * **Play** packs your changes, updates your private server and starts the client; **Teleport** moves a running game to the spot you look at
@@ -119,7 +126,7 @@ spherical harmonics, and bloom. It is a faithful approximation, not a copy of th
 | **Game files** | Your own WildStar client (build 16042). No game data is part of this project |
 | **To build** | Rust stable, 1.95 or newer (tested with 1.99) through [rustup](https://rustup.rs), and the Visual Studio Build Tools with "Desktop development with C++" |
 | **For Save, Play and the server tools** | Python 3.8 or newer and `python -m pip install numpy` |
-| **For Play (optional)** | A private server: [NexusForever](https://github.com/NexusForever/NexusForever) (.NET 10) or [Bezgelor](https://github.com/jrimmer/bezgelor) (Erlang, Elixir, PostgreSQL) |
+| **For Play (optional)** | A private server: [NexusForever](https://github.com/NexusForever/NexusForever) (.NET 10) or [Bezgelor](https://github.com/jrimmer/bezgelor) (Erlang, Elixir, PostgreSQL in Docker, and Git for Windows) |
 
 The editor opens and edits tiles without a server. Server and client are only needed to play your map.
 
@@ -138,7 +145,7 @@ straight away:
 cargo run --release -- --area "C:\path\to\Map\Name\Name.3747.area"
 ```
 
-Other useful commands: `cargo build --release` (the exe is `target\release\ParaWorldEditor.exe`), `cargo test` (about 180 tests,
+Other useful commands: `cargo build --release` (the exe is `target\release\ParaWorldEditor.exe`), `cargo test` (more than 200 tests,
 no game files needed), `cargo check` (fast error check). Every step, including the helper tools, is in
 [docs/TOOLS_AND_BUILD.md](docs/TOOLS_AND_BUILD.md).
 
@@ -152,7 +159,7 @@ On the first start the settings open by themselves with a checklist of what is s
 1. **Your WildStar folder.** Choose it once. The editor finds `ClientData` (and `ClientDataEN`) by itself, reads its models, textures and tables from there, and makes the game copy from it. This folder is only read.
 2. **A game copy.** The editor makes a copy of the client (about 16 GB, once; `python tools/ws_mods.py setup` does the same). Everything
    you save goes into this copy, never into your original client. By default it is called `WildStarDebug`.
-3. **Your private server folder:** NexusForever or Bezgelor (only needed for Play).
+3. **Your private server folder:** NexusForever or Bezgelor (for Play and NPCs). The editor recognises which one it is.
 
 The choices are remembered in small `paraworld_*.txt` and `paraworld_server.json` files next to the tools. They hold your paths and
 are ignored by git.
@@ -169,17 +176,51 @@ are ignored by git.
 
 Packing into the archive is not possible while the game runs (the archive is open); the loose files are picked up at the next Play.
 
+### Placing NPCs
+
+Choose your server with **File > Settings... > Choose server folder...**, open a map and use the **NPCs** tab (`5`). Neither server has
+to be built or changed for this, and every change is saved at once. Restart the server (Play does it for Bezgelor) to see it in game.
+
+* **NexusForever**: the world database has to be running and filled. The editor reads the login from `WorldServer.json` in the server
+  folder or its `bin` folder; without that file you enter it in the NPCs tab. The first change of a session saves a backup to `db_backups`.
+* **Bezgelor**: your changes go into its data folder as `paraworld_npcs.json` and a merged `creature_spawns.json`. To undo everything,
+  remove both; if there is a `creature_spawns.before_paraworld.json`, rename it back to `creature_spawns.json`.
+
+### Using the editor from an AI client (MCP)
+
+The editor has a built-in [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI client can look at
+the open zone and work in it. It is **off** until you switch it on in the **AI** menu, which also copies the setup for
+your client. For Claude Code:
+
+```powershell
+claude mcp add --transport http paraworld http://127.0.0.1:4517/mcp
+```
+
+The client can open zones, move the camera, take screenshots, read and shape the ground, paint textures, place objects
+and NPCs, change the sky, undo and save. Terrain, painting and objects are normal undo steps and are only kept when saved. NPC changes
+reach the server at once. The sky is not part of undo.
+
+For texturing the client can look at textures as pictures, read what lies on the ground, texture land by height and slope,
+lay textures from a grid, paint or erase with a brush or on an area (limited by slope and height, with irregular edges),
+swap one texture for another and tint the ground colour. It can copy a piece of ground with heights, textures, colour and objects,
+keep it while another map is opened, and place it there turned, mirrored or stretched. Clutter can be allowed or forbidden per area.
+
+Only programs on your own computer can connect, and web pages are refused. There is no password: while the server is on,
+every program you run can use it.
+
 ## Servers: NexusForever and Bezgelor
 
 Both are separate open source projects you install yourself; they are not part of this repository.
 
 | | NexusForever | Bezgelor |
 |---|---|---|
-| Status in the editor | Used every day; the main tested path | Adapter written and tested against a scratch folder, not yet against a long-running server |
-| What the sync does | Writes terrain into the server's `.nfmap`, hands over changed tables | Writes `.bzt` / `.bzz` terrain for your own maps only and extracts changed tables with Bezgelor's own extractor |
-| Restart | Only the world server | The whole Erlang VM (auth, realm and world) |
+| Status in the editor | Tested in the game with terrain and tables | Tested with a running server: login and walking on an own map work |
+| What the sync does | Writes terrain into the server's `.nfmap`, hands over changed tables | Writes `.bzt` / `.bzz` terrain and extracts changed tables with Bezgelor's own extractor |
+| NPCs | In the server's MySQL or MariaDB world database; the login is read from the server's own config file | In Bezgelor's data folder; no database login needed |
+| Restart | Only the world server | The whole Erlang VM (auth, realm and world). Play starts it, or restarts it when its data is older than yours |
 
-The editor never changes server code and never overwrites a retail map on the server. Setup help for Bezgelor (in German):
+The editor never changes server code or settings. When you edit an original map, its other tiles stay as they are. The editor only
+stops a Bezgelor it started itself. Setup help for Bezgelor (in German):
 [docs/bezgelor_einrichten.md](docs/bezgelor_einrichten.md). To check that client files and server agree, run `python tools/check_sync.py`.
 
 ## Keyboard and mouse
@@ -195,6 +236,7 @@ The editor never changes server code and never overwrites a retail map on the se
 | `Ctrl` / `Shift` while colour painting | Take the colour away / smooth |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+S` | Save |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+Shift+O` | New map / open map / open file |
 | `W A S D`, `Q E`, right / middle drag | Move and turn the camera |
 | `M` | Map |
 
@@ -245,7 +287,8 @@ docs/                      format descriptions, build and tool guide, Bezgelor s
 * **Rendering is close, not identical.** Known open points: the exact tint of clutter against the game, a few sky fields, tile seams on
   some maps, and the world map picture. Details are in [AGENTS.md](AGENTS.md).
 * **Models are read only.** The editor places existing models; it does not edit or export them.
-* **Bezgelor is not yet tested against a long-running server.**
+* **NPCs placed for Bezgelor** are read correctly by the server's own loader, but have not been looked at in the game yet.
+* **`.ParaT` is new.** The format may still change; keep the original of anything you convert.
 * Some zone and creature content depends on what your server implements; the editor only writes the game data.
 * The user interface is in English. Some older notes in `docs/editor/` are in German.
 
@@ -259,6 +302,8 @@ docs/                      format descriptions, build and tool guide, Bezgelor s
 | The game shows the old map | Packing failed or the world server was not restarted. Run `python tools/check_sync.py` |
 | No screenshot is produced | Set `PARAWORLD_SHOT_FOCUS` and `PARAWORLD_SHOT_ORBIT` as well, and give clutter 60 seconds or more |
 | Clutter looks different from the game | Make the four clutter presets of the texture equal (the Clutter panel offers a button for it) |
+| Bezgelor says "Cipher not supported in this libcrypto version" at login | Start it with Play. The game's login needs RC4, which Erlang for Windows does not bring; the editor takes the module from Git for Windows |
+| The creature list in the NPCs tab is empty | The tab names the reason. Fix it and press *Reload* |
 | A tool prints "missing numpy" | `python -m pip install numpy` |
 
 ## Documentation index

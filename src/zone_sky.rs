@@ -72,6 +72,10 @@ pub struct ZoneSky {
 }
 
 impl ZoneSky {
+    /// Changes with the content of the edits, 0 for none.
+    pub fn mark(&self) -> u64 { crate::file_menu::mark(self.edits.iter().map(|(p, e)| (p, &e.bytes))) }
+    pub fn forget(&mut self) { self.edits.clear(); }
+
     pub fn navigation(&mut self, ui: &mut egui::Ui) {
         let before = self.page;
         ui.horizontal_wrapped(|ui| {
@@ -116,6 +120,13 @@ impl ZoneSky {
             data.brush(streaming, loaded, edit, at, radius, erase);
         }
         (data.kind, data.zone) = old;
+    }
+
+    /// Give every cell of a tile the same sky.
+    pub fn set_sky(&mut self, path: &Path, area: &RawArea, sky: u32) -> Result<RawArea, String> {
+        let cells = (0..256).filter(|&i| area.cells[i].is_some())
+            .map(|i| (i, CellAssign { zone: None, sky: Some(sky) })).collect();
+        assign(&mut self.edits, path, area, cells)
     }
 
     /// The zone chosen in the list, if any.

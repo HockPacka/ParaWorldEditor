@@ -1,10 +1,11 @@
-//! Creatures in the local world database: place, move, change and delete them.
-//!
-//! The first change of a session dumps the entity tables to `db_backups/`, and
+//! Creatures of the chosen server: place, move, change and delete them. Everything is
+//! saved at once. Bezgelor's are in `bezgelor_npcs`; for NexusForever the first change of a session dumps the entity tables to `db_backups/`, and
 //! every change leaves a note that "Play" must restart the world server.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::npc_data::Database;
+use crate::bezgelor_npcs;
+use crate::npc_data::Server;
+use crate::world_db::Login;
 
 /// Entities made by the editor start here, far above the shipped spawns.
 const OWN_IDS: u32 = 1_000_000;
@@ -22,11 +23,13 @@ pub struct Spawn {
     pub level: u32,
     /// Used when no spawn of this creature exists.
     pub faction: u32,
+    /// The client's look, used like `faction`.
+    pub display: u32,
 }
 
 fn insert(s: &Spawn) -> String {
     let [x, y, z] = s.position;
-    let Spawn { world, creature, area, yaw, level, faction, .. } = *s;
+    let Spawn { world, creature, area, yaw, level, faction, display, .. } = *s;
     let health = level * 200;
     format!(
         "set @id := (select greatest(coalesce(max(id),0)+1,{OWN_IDS}) from entity);\
@@ -34,7 +37,7 @@ fn insert(s: &Spawn) -> String {
              order by world={world} desc, id limit 1);\
          insert into entity (id,type,creature,world,area,x,y,z,rx,ry,rz,displayinfo,outfitinfo,faction1,faction2) \
              select @id,coalesce(t.type,0),{creature},{world},{area},{x},{y},{z},{yaw},0,0,\
-             coalesce(t.displayinfo,0),coalesce(t.outfitinfo,0),coalesce(t.faction1,{faction}),\
+             coalesce(t.displayinfo,{display}),coalesce(t.outfitinfo,0),coalesce(t.faction1,{faction}),\
              coalesce(t.faction2,{faction}) from (select 1) one left join entity t on t.id=@t;\
          insert into entity_stats (id,stat,value) select @id,stat,value from entity_stats where id=@t;\
          insert ignore into entity_stats (id,stat,value) values (@id,{STAT_HEALTH},{health}),\
@@ -54,7 +57,7 @@ fn stats(id: u32, level: u32, health: u32) -> String {
         ({id},{STAT_LEVEL},{level}),({id},{STAT_HEALTH},{health});")
 }
 
-fn backup(database: &Database) -> Result<(), String> {
+fn backup(database: &Login) -> Result<(), String> {
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.load(Ordering::Relaxed) {
         return Ok(());
@@ -71,9 +74,8 @@ fn backup(database: &Database) -> Result<(), String> {
 }
 
 /// Run statements as one transaction and return the rows they select.
-fn write(sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let database = Database::find()?;
-    backup(&database)?;
+fn write(database: &Login, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    backup(database)?;
     let rows = database.query(&format!("start transaction;{sql}commit;"))?;
     if let Some(repository) = crate::debug_client::repository() {
         std::fs::write(repository.join("paraworld_restart_world"), "creatures changed")
@@ -84,22 +86,35 @@ fn write(sql: &str) -> Result<Vec<Vec<String>>, String> {
 
 /// Add a creature and return its entity id.
 pub fn place(spawn: &Spawn) -> Result<u32, String> {
-    write(&format!("{}select @id;", insert(spawn)))?
-        .first().and_then(|r| r.first()?.parse().ok())
-        .ok_or_else(|| "The database returned no id".into())
+    match Server::find()? {
+        Server::Bezgelor(_) => bezgelor_npcs::place(spawn),
+        Server::NexusForever(database) => write(&database, &format!("{}select @id;", insert(spawn)))?
+            .first().and_then(|r| r.first()?.parse().ok())
+            .ok_or_else(|| "The database returned no id".into()),
+    }
 }
 
 pub fn set_position(id: u32, area: u32, position: [f32; 3], rotation: [f32; 3]) -> Result<(), String> {
-    write(&moved(id, area, position, rotation)).map(drop)
+    match Server::find()? {
+        Server::Bezgelor(_) => bezgelor_npcs::set_position(id, area, position, rotation),
+        Server::NexusForever(database) => write(&database, &moved(id, area, position, rotation)).map(drop),
+    }
 }
 
+/// Bezgelor works the health out from the level.
 pub fn set_stats(id: u32, level: u32, health: u32) -> Result<(), String> {
-    write(&stats(id, level, health)).map(drop)
+    match Server::find()? {
+        Server::Bezgelor(_) => bezgelor_npcs::set_level_of(id, level),
+        Server::NexusForever(database) => write(&database, &stats(id, level, health)).map(drop),
+    }
 }
 
 /// Stats, path and vendor rows go with it.
 pub fn delete(id: u32) -> Result<(), String> {
-    write(&format!("delete from entity where id={id};")).map(drop)
+    match Server::find()? {
+        Server::Bezgelor(_) => bezgelor_npcs::delete(id),
+        Server::NexusForever(database) => write(&database, &format!("delete from entity where id={id};")).map(drop),
+    }
 }
 
 #[cfg(test)]
@@ -111,10 +126,10 @@ mod tests {
     #[test]
     #[ignore]
     fn creature_statements_work_on_the_real_database() {
-        let database = Database::find().unwrap();
+        let Server::NexusForever(database) = Server::find().unwrap() else { panic!("no NexusForever") };
         for creature in [312, 4_000_000] {
             let spawn = Spawn { world: 51, creature, area: 21, position: [1.5, -2.0, 3.0],
-                yaw: 1.0, level: 7, faction: 171 };
+                yaw: 1.0, level: 7, faction: 171, display: 0 };
             let sql = format!("start transaction;{}{}{}select type,faction1,x,rx,displayinfo from entity \
                 where id=@id;select stat,value from entity_stats where id=@id order by stat;rollback;",
                 insert(&spawn), moved(1, 21, [0.0; 3], [0.0; 3]).replace("id=1", "id=@id"),

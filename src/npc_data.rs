@@ -1,12 +1,13 @@
-//! The NPCs of a map: rows of the local NexusForever world database joined with
-//! names, factions, models and splines from the client tables. Changes are in
-//! `npc_write`.
+//! The NPCs of a map: the spawns of the chosen server (NexusForever's world database or
+//! Bezgelor's spawn data) joined with names, factions, models and splines from the client
+//! tables. Changes are in `npc_write`.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use wildstar_formats::assets::AssetIndex;
 use wildstar_formats::tbl::{Table, Value};
+
+use crate::world_db::Login;
 
 /// `Stat.Level` in the server's `entity_stats`.
 const STAT_LEVEL: u32 = 10;
@@ -55,6 +56,8 @@ pub struct NpcData {
     pub map_worlds: Vec<u32>,
     /// All creatures with a model, by name.
     pub kinds: Vec<Kind>,
+    /// From a Bezgelor server, which works the health out from the level.
+    pub bezgelor: bool,
 }
 
 pub fn kind_name(kind: u32) -> &'static str {
@@ -63,96 +66,21 @@ pub fn kind_name(kind: u32) -> &'static str {
     NAMES.get(kind as usize).copied().unwrap_or("Entity")
 }
 
-/// How to reach the world database: the server's own `WorldServer.json`.
-pub(crate) struct Database {
-    client: PathBuf,
-    host: String,
-    port: String,
-    user: String,
-    password: String,
-    name: String,
+/// Where the chosen server keeps its NPCs.
+pub enum Server {
+    NexusForever(Login),
+    Bezgelor(PathBuf),
 }
 
-impl Database {
-    pub(crate) fn find() -> Result<Self, String> {
-        let config = crate::debug_client::repository()
-            .or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().ok())
-            .ok_or("Repository folder not found")?
-            .join("NexusForever/Source/NexusForever.WorldServer/bin/Debug/net10.0/WorldServer.json");
-        let text = std::fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
-        let settings = world_connection(&text)
-            .ok_or("WorldServer.json has no world database connection string")?;
-        let get = |key: &str| settings.get(key).cloned().unwrap_or_default();
-        Ok(Self {
-            client: database_client()
-                .ok_or("No mariadb.exe found (set PARAWORLD_MARIADB to its path)")?,
-            host: get("server"), port: get("port"), user: get("user"), password: get("password"),
-            name: get("database"),
-        })
-    }
-
-    /// Write `tables` as SQL to `file`.
-    pub(crate) fn dump(&self, tables: &[&str], file: &Path) -> Result<(), String> {
-        let program = ["mariadb-dump.exe", "mysqldump.exe"].iter()
-            .map(|name| self.client.with_file_name(name)).find(|p| p.is_file())
-            .ok_or("No mariadb-dump.exe next to the client, so no backup: nothing changed")?;
-        let mut command = Command::new(&program);
-        command.arg(format!("--host={}", self.host)).arg(format!("--port={}", self.port))
-            .arg(format!("--user={}", self.user)).arg("--single-transaction")
-            .arg(format!("--result-file={}", file.display()))
-            .arg(&self.name).args(tables).env("MYSQL_PWD", &self.password);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let output = command.output().map_err(|e| format!("{}: {e}", program.display()))?;
-        if !output.status.success() {
-            return Err(format!("Backup failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+impl Server {
+    /// The chosen server, or the one that comes with the repository.
+    pub fn find() -> Result<Self, String> {
+        let folder = crate::debug_client::server_folder().ok_or("Choose a server folder first")?;
+        if crate::debug_client::server_kind_of(&folder) == "bezgelor" {
+            return Ok(Self::Bezgelor(folder));
         }
-        Ok(())
+        Login::find(&folder).map(Self::NexusForever)
     }
-
-    /// Rows of a query as tab separated fields.
-    pub(crate) fn query(&self, sql: &str) -> Result<Vec<Vec<String>>, String> {
-        let mut command = Command::new(&self.client);
-        command.arg(format!("--host={}", self.host)).arg(format!("--port={}", self.port))
-            .arg(format!("--user={}", self.user))
-            .args(["--batch", "--skip-column-names", "--execute", sql])
-            .arg(&self.name)
-            // Not on the command line, where other programs could read it.
-            .env("MYSQL_PWD", &self.password);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let output = command.output().map_err(|e| format!("{}: {e}", self.client.display()))?;
-        if !output.status.success() {
-            return Err(format!("World database: {}", String::from_utf8_lossy(&output.stderr).trim()));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).lines()
-            .map(|line| line.split('\t').map(str::to_owned).collect()).collect())
-    }
-}
-
-fn world_connection(json: &str) -> Option<HashMap<String, String>> {
-    json.lines().filter(|l| l.contains("ConnectionString") && l.contains("server="))
-        .filter_map(|line| {
-            let value = line.split('"').find(|p| p.contains("server="))?;
-            Some(value.split(';').filter_map(|part| part.split_once('='))
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-                .collect::<HashMap<_, _>>())
-        })
-        .find(|settings| settings.get("database").is_some_and(|d| d.contains("world")))
-}
-
-fn database_client() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PARAWORLD_MARIADB") {
-        return Some(path.into());
-    }
-    let programs = std::env::var_os("ProgramFiles")?;
-    std::fs::read_dir(programs).ok()?.flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            name.starts_with("mariadb") || name.starts_with("mysql")
-        })
-        .flat_map(|e| ["mariadb.exe", "mysql.exe"].map(|exe| e.path().join("bin").join(exe)))
-        .find(|p| p.is_file())
 }
 
 fn table(index: &AssetIndex, name: &str) -> Result<Table, String> {
@@ -223,19 +151,9 @@ impl Texts {
     }
 }
 
-/// Everything the world database holds for the map folder `map`.
-pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
-    let database = Database::find()?;
-    let wanted = format!("Map\\{map}");
-    let worlds_table = table(index, "World")?;
-    let mut map_worlds: Vec<u32> = rows(&worlds_table, "World", &["assetPath"])?.iter()
-        .filter(|(_, row)| row[0].as_text().is_some_and(|p| p.eq_ignore_ascii_case(&wanted)))
-        .map(|(&id, _)| id).collect();
-    if map_worlds.is_empty() {
-        return Ok(NpcData::default());
-    }
-    map_worlds.sort_unstable();
-    let ids = map_worlds.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+/// The spawns of `worlds` in a NexusForever world database.
+fn database_npcs(database: &Login, worlds: &[u32]) -> Result<Vec<Npc>, String> {
+    let ids = worlds.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let number = |row: &[String], n: usize| row.get(n).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
     let float = |row: &[String], n: usize| row.get(n).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
     let mut npcs: Vec<Npc> = database
@@ -265,6 +183,32 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
     let goods: HashMap<u32, u32> = database
         .query(&format!("select t.id,count(*) from entity_vendor_item t {of_map} group by t.id"))?
         .iter().map(|r| (number(r, 0), number(r, 1))).collect();
+    for npc in &mut npcs {
+        npc.level = levels.get(&npc.id).copied();
+        npc.health = healths.get(&npc.id).copied();
+        npc.spline = splines.get(&npc.id).copied().unwrap_or(0);
+        npc.vendor_items = goods.get(&npc.id).copied().unwrap_or(0);
+    }
+    Ok(npcs)
+}
+
+/// Everything the server holds for the map folder `map`.
+pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
+    let server = Server::find()?;
+    let wanted = format!("Map\\{map}");
+    // The editor adds its maps to the table in the game folder; the client files may not know them.
+    let worlds_table = crate::zone_content::read_table(index, crate::debug_client::folder().as_deref(), "World.tbl")?;
+    let mut map_worlds: Vec<u32> = rows(&worlds_table, "World", &["assetPath"])?.iter()
+        .filter(|(_, row)| row[0].as_text().is_some_and(|p| p.eq_ignore_ascii_case(&wanted)))
+        .map(|(&id, _)| id).collect();
+    if map_worlds.is_empty() {
+        return Err(format!("{map} is not a world of the server yet. Save the map once (Ctrl+S), then press Reload."));
+    }
+    map_worlds.sort_unstable();
+    let mut npcs = match &server {
+        Server::NexusForever(database) => database_npcs(database, &map_worlds)?,
+        Server::Bezgelor(folder) => crate::bezgelor_npcs::load(folder, &map_worlds)?,
+    };
 
     let creatures = table(index, "Creature2")?;
     let creatures = rows(&creatures, "Creature2", &["localizedTextIdName", "creature2DisplayGroupId"])?;
@@ -288,7 +232,8 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
     let nodes_table = table(index, "Spline2Node")?;
     let nodes = rows(&nodes_table, "Spline2Node",
         &["splineId", "ordinal", "position0", "position1", "position2"])?;
-    let mut paths: HashMap<u32, Vec<(u32, [f32; 3])>> = splines.values().map(|&s| (s, Vec::new())).collect();
+    let mut paths: HashMap<u32, Vec<(u32, [f32; 3])>> = npcs.iter().filter(|n| n.spline != 0)
+        .map(|n| (n.spline, Vec::new())).collect();
     for row in nodes.values() {
         if let Some(path) = row[0].as_id().and_then(|s| paths.get_mut(&s)) {
             let at = std::array::from_fn(|i| row[2 + i].as_float().unwrap_or(0.0));
@@ -315,11 +260,7 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
         npc.scale = (size(&creature_sizes, npc.creature) * size(&display_sizes, npc.display)).clamp(0.05, 50.0);
         npc.faction = text(factions.get(&npc.factions[0]).and_then(|f| f[0].as_id()))
             .unwrap_or_else(|| format!("Faction {}", npc.factions[0]));
-        npc.level = levels.get(&npc.id).copied();
-        npc.health = healths.get(&npc.id).copied();
-        npc.spline = splines.get(&npc.id).copied().unwrap_or(0);
         npc.path = paths.get(&npc.spline).map(|p| p.iter().map(|n| n.1).collect()).unwrap_or_default();
-        npc.vendor_items = goods.get(&npc.id).copied().unwrap_or(0);
     }
     let creature_table = table(index, "Creature2")?;
     let factions_of: HashMap<u32, u32> = if creature_table.column("factionId").is_some() {
@@ -335,11 +276,14 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
         let size = |sizes: &HashMap<u32, f32>, id: u32| sizes.get(&id).copied().filter(|&s| s > 0.0).unwrap_or(1.0);
         model.as_ref()?;
         Some(Kind {
-            creature, name: text(row[0].as_id())?, display, model,
+            creature, name: text(row[0].as_id()).or_else(|| texts.is_none().then(|| format!("Creature {creature}")))?, display, model,
             scale: (size(&creature_sizes, creature) * size(&display_sizes, display)).clamp(0.05, 50.0),
             faction: factions_of.get(&creature).copied().filter(|&f| f != 0).unwrap_or(171),
         })
     }).collect();
+    if kinds.is_empty() {
+        return Err("No creature could be read from the client files. Press Reload.".into());
+    }
     kinds.sort_by(|a, b| a.name.cmp(&b.name).then(a.creature.cmp(&b.creature)));
     let mut worlds: HashMap<u32, usize> = HashMap::new();
     for npc in &npcs {
@@ -347,22 +291,13 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
     }
     let mut worlds: Vec<(u32, usize)> = worlds.into_iter().collect();
     worlds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    Ok(NpcData { npcs, worlds, map_worlds, kinds })
+    Ok(NpcData { npcs, worlds, map_worlds, kinds, bezgelor: matches!(server, Server::Bezgelor(_)) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_world_connection_is_read_from_the_server_settings() {
-        let json = r#"
-            "Auth": { "ConnectionString": "server=a;database=nexus_forever_auth" },
-            "World": { "ConnectionString": "server=127.0.0.1;port=3306;user=u;password=p;database=nexus_forever_world" }"#;
-        let settings = world_connection(json).unwrap();
-        assert_eq!(settings["server"], "127.0.0.1");
-        assert_eq!(settings["database"], "nexus_forever_world");
-    }
+    use std::path::Path;
 
     /// `cargo test -p ParaWorldEditor real_npcs -- --ignored`, with the database running.
     #[test]

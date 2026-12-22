@@ -30,6 +30,12 @@ def main():
     import ws_mods
     if client:
         ws_mods.DEBUG = client
+    with ws_mods.alone():
+        sync(kind, register_world, update_server_map, ws_mods)
+    print('Synced.')
+
+
+def sync(kind, register_world, update_server_map, ws_mods):
     register_world.register()
     if kind == 'nexusforever':
         update_server_map.main(['--client', client or update_server_map.CLIENT])
@@ -41,7 +47,6 @@ def main():
         print('The game is running: client files are packed at the next Play.')
     else:
         ws_mods.apply()
-    print('Synced.')
 
 
 if __name__ == '__main__':

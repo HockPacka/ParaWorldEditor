@@ -10,6 +10,8 @@ use bevy_egui::egui;
 use crate::area_ops::{self, Clip, Heights, Key, Op, OpSettings, Placement};
 use crate::chunk_file;
 use crate::data_tool::DataTool;
+use crate::erosion::{self, Trace, Water};
+use crate::shaping::Traces;
 use crate::terrain_edit::TerrainEdit;
 use crate::terrain_paint::TerrainPaint;
 use crate::streaming::WorldStreaming;
@@ -36,6 +38,8 @@ pub enum Request {
     /// Place the copy around this point.
     Paste(Vec2),
     SelectTile,
+    /// The chosen texture where the water left this trace.
+    PaintTrace(Traces),
     /// The generator of the panel as a new layer.
     AddLayer,
     /// New settings for the layers of one generator.
@@ -100,6 +104,63 @@ struct Preview {
     lines: Vec<(Vec3, Vec3)>,
 }
 
+/// What a water erosion was computed from: selection, ground, settings, soft edge.
+type WaterOf = (u64, (u64, u64), Water, f32);
+
+struct Eroded {
+    of: WaterOf,
+    heights: Arc<Heights>,
+    traces: Arc<HashMap<Key, Trace>>,
+}
+
+/// Water erosion running in the background.
+struct Job {
+    of: WaterOf,
+    worker: std::thread::JoinHandle<Option<erosion::Result>>,
+    progress: Arc<std::sync::atomic::AtomicU32>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Default)]
+struct WaterTool {
+    settings: Water,
+    /// Show the result on the ground.
+    preview: bool,
+    /// Apply as soon as it is ready.
+    apply: bool,
+    job: Option<Job>,
+    done: Option<Eroded>,
+}
+
+impl WaterTool {
+    /// Keep the result up with the settings.
+    fn update(&mut self, of: WaterOf, start: impl FnOnce() -> Option<(Heights, Heights)>) {
+        use std::sync::atomic::Ordering;
+        if self.job.as_ref().is_some_and(|job| job.worker.is_finished()) {
+            let job = self.job.take().unwrap();
+            if let Ok(Some(result)) = job.worker.join() {
+                self.done = Some(Eroded { of: job.of, heights: Arc::new(result.heights), traces: Arc::new(result.traces) });
+            }
+        }
+        let wanted = (self.preview || self.apply) && self.done.as_ref().is_none_or(|d| d.of != of);
+        match &self.job {
+            Some(job) if !wanted || job.of != of => job.stop.store(true, Ordering::Relaxed),
+            None if wanted => {
+                let Some((weights, ground)) = start() else {
+                    (self.preview, self.apply) = (false, false);
+                    return;
+                };
+                let (progress, stop) = (Arc::default(), Arc::default());
+                let (told, asked) = (Arc::clone(&progress), Arc::clone(&stop));
+                let water = of.2;
+                let worker = std::thread::spawn(move || erosion::run(&water, &weights, &ground, &told, &asked));
+                self.job = Some(Job { of, worker, progress, stop });
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AreaTool {
     pub shape: Shape,
@@ -128,6 +189,7 @@ pub struct AreaTool {
     adding: bool,
     removing: bool,
     preview: Preview,
+    water: WaterTool,
     outline: (u64, u64, Vec<(Vec3, Vec3)>),
 }
 
@@ -139,6 +201,14 @@ fn change(edit: &mut TerrainEdit, change: impl FnOnce(&mut HashSet<Key>)) {
 impl AreaTool {
     pub fn new() -> Self {
         Self { show_preview: true, feather: 8.0, ..Default::default() }
+    }
+
+    /// For pictures: set up water erosion, as a preview or applied.
+    pub fn try_water(&mut self, strength: f32, apply: bool) {
+        self.settings.op = Op::Water;
+        self.water.settings.strength = strength;
+        self.water.preview = !apply;
+        self.water.apply = apply;
     }
 
     /// The mouse button is held on the ground at `at`.
@@ -190,7 +260,7 @@ impl AreaTool {
 }
 
 /// Heights of every loaded point in a range.
-fn gather(range: (Key, Key), edit: &mut TerrainEdit, paint: &mut TerrainPaint,
+pub(crate) fn gather(range: (Key, Key), edit: &mut TerrainEdit, paint: &mut TerrainPaint,
     streaming: &mut WorldStreaming) -> Heights {
     let mut ground = Heights::new();
     streaming.for_tiles((area_ops::world(range.0), area_ops::world(range.1)), edit, paint, &mut |e, _| {
@@ -205,7 +275,31 @@ fn padded<'a>(points: impl IntoIterator<Item = &'a Key>) -> Option<(Key, Key)> {
     area_ops::bounds(points).map(|(a, b)| ((a.0 - 1, a.1 - 1), (b.0 + 1, b.1 + 1)))
 }
 
-fn write_heights(patch: &Heights, edit: &mut TerrainEdit, paint: &mut TerrainPaint,
+/// Paint texture `id` where the last water erosion left the trace `kind`.
+fn paint_trace(kind: Traces, id: u32, edit: &mut TerrainEdit, paint: &mut TerrainPaint,
+    streaming: &mut WorldStreaming) -> bool {
+    let Some(traces) = edit.options.masks.traces.clone() else { return false };
+    let Some((low, high)) = area_ops::bounds(traces.keys()) else { return false };
+    let range = (area_ops::world(low), area_ops::world(high) + 2.0);
+    // Texels lie between the points, so blend the four around them.
+    let share = |at: Vec2| {
+        let cell = (at / 2.0).floor();
+        let part = at / 2.0 - cell;
+        let value = |dx: i32, dz: i32| traces.get(&(cell.x as i32 + dx, cell.y as i32 + dz))
+            .map_or(0.0, |t| kind.of(t));
+        value(0, 0).lerp(value(1, 0), part.x).lerp(value(0, 1).lerp(value(1, 1), part.x), part.y)
+    };
+    let layers = [(id, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)];
+    let mut changed = false;
+    streaming.for_tiles(range, edit, paint, &mut |_, p| {
+        let done = p.write_texels(range, &|at| Some((layers, share(at))).filter(|v| v.1 > 0.02));
+        changed |= done;
+        (false, done)
+    });
+    changed
+}
+
+pub(crate) fn write_heights(patch: &Heights, edit: &mut TerrainEdit, paint: &mut TerrainPaint,
     streaming: &mut WorldStreaming) -> bool {
     let Some((low, high)) = area_ops::bounds(patch.keys()) else { return false };
     let mut changed = false;
@@ -484,7 +578,42 @@ pub fn run(state: &mut crate::ParaWorldState, edit: &mut TerrainEdit, paint: &mu
     paint.end();
     streaming.finish_stroke(edit, paint);
     let zone = streaming.active_map.is_some();
+    if matches!(request, Request::Apply) && state.area.settings.op == Op::Water {
+        let tool = &mut state.area;
+        let of = tool.water_of(edit, streaming);
+        let Some(done) = tool.water.done.as_ref().filter(|d| d.of == of) else {
+            // `show` asks again once it is computed.
+            tool.water.apply = true;
+            state.status = "Water erosion is being computed...".into();
+            return None;
+        };
+        let (heights, traces) = (done.heights.clone(), done.traces.clone());
+        tool.water.apply = false;
+        // Or the next preview would already erode the eroded ground.
+        tool.water.preview = false;
+        tool.water.done = None;
+        let changed = write_heights(&heights, edit, paint, streaming);
+        edit.options.masks.traces = Some(traces);
+        edit.options.masks.serial += 1;
+        state.status = if changed {
+            "Water erosion done; one undo step. Its traces are now under Brush masks.".into()
+        } else {
+            edit.blocked().unwrap_or("Nothing changed. Select ground first.").into()
+        };
+        edit.end_stroke();
+        streaming.finish_stroke(edit, paint);
+        return changed.then_some("Water erosion");
+    }
     match request {
+        Request::PaintTrace(kind) => {
+            let Some(id) = paint.selected_id else {
+                state.status = "Choose a texture in Paint first.".into();
+                return None;
+            };
+            let changed = paint_trace(kind, id, edit, paint, streaming);
+            state.status = if changed { format!("Texture #{id} painted; one undo step.") }
+                else { "Nothing changed.".into() };
+        }
         Request::SelectTile => {
             let half = Vec2::splat(256.0);
             let all = area_ops::rectangle(edit.origin - half, edit.origin + half);
@@ -497,6 +626,7 @@ pub fn run(state: &mut crate::ParaWorldState, edit: &mut TerrainEdit, paint: &mu
                 .map_or(1, |d| d.as_nanos() as u64);
             let shape = crate::terrain_layers::GeneratorShape { id, settings: state.area.settings,
                 feather: state.area.feather, area: Arc::new(selection.iter().copied().collect()) };
+            edit.zone_target = None;
             let tiles = layers_on_tiles((area_ops::world(low), area_ops::world(high)), edit, paint, streaming,
                 |e| e.is_ready(), |stack, heights, origin| stack.add_generator(heights, shape.clone(), origin));
             state.status = format!("Generator layer on {tiles} tile(s). Adjust it under Layers.");
@@ -516,7 +646,7 @@ pub fn run(state: &mut crate::ParaWorldState, edit: &mut TerrainEdit, paint: &mu
             state.status = if write_heights(&patch, edit, paint, streaming) {
                 "Done; one undo step.".into()
             } else {
-                edit.layers.blocked().unwrap_or("Nothing changed. Select ground first.").into()
+                edit.blocked().unwrap_or("Nothing changed. Select ground first.").into()
             };
         }
         Request::Copy => {
@@ -576,8 +706,36 @@ pub fn run(state: &mut crate::ParaWorldState, edit: &mut TerrainEdit, paint: &mu
     match request {
         Request::Paste(_) => Some("Chunk paste"),
         Request::Apply => Some("Area filter"),
+        Request::PaintTrace(_) => Some("Paint traces"),
         _ => None,
     }
+}
+
+/// Copy the given points for an AI client. Selection and panel of the user stay as they are.
+#[allow(clippy::too_many_arguments)]
+pub fn take(points: HashSet<Key>, feather: f32, state: &mut crate::ParaWorldState, edit: &mut TerrainEdit,
+    paint: &mut TerrainPaint, streaming: &mut WorldStreaming, loaded: &mut crate::LoadedArea,
+    props: &mut crate::prop_edit::PropScene) -> Option<Copied> {
+    let tool = AreaTool { feather, request: Some(Request::Copy), ..AreaTool::new() };
+    let mine = std::mem::replace(&mut state.area, tool);
+    let selection = std::mem::replace(&mut edit.options.masks.selection, Arc::new(points));
+    run(state, edit, paint, streaming, loaded, props);
+    edit.options.masks.selection = selection;
+    let mut copied = std::mem::replace(&mut state.area, mine).copied?;
+    copied.selection.clear();
+    (!copied.clip.points.is_empty()).then_some(copied)
+}
+
+/// Place a copy for an AI client; gives it back with what happened.
+#[allow(clippy::too_many_arguments)]
+pub fn lay(copied: Copied, at: Vec2, placement: Placement, parts: PasteParts, state: &mut crate::ParaWorldState,
+    edit: &mut TerrainEdit, paint: &mut TerrainPaint, streaming: &mut WorldStreaming, loaded: &mut crate::LoadedArea,
+    props: &mut crate::prop_edit::PropScene) -> (Option<Copied>, Result<String, String>) {
+    let tool = AreaTool { placement, parts, copied: Some(copied), request: Some(Request::Paste(at)), ..AreaTool::new() };
+    let mine = std::mem::replace(&mut state.area, tool);
+    let done = run(state, edit, paint, streaming, loaded, props);
+    let told = if done.is_some() { Ok(state.status.clone()) } else { Err("It could not be placed there".to_string()) };
+    (std::mem::replace(&mut state.area, mine).copied, told)
 }
 
 pub fn panel(ui: &mut egui::Ui, tool: &mut AreaTool, edit: &mut TerrainEdit) {
@@ -592,6 +750,10 @@ pub fn panel(ui: &mut egui::Ui, tool: &mut AreaTool, edit: &mut TerrainEdit) {
                 for &(op, name) in list { ui.radio_value(&mut s.op, op, name); }
             });
             ui.add_space(3.0);
+        }
+        if s.op == Op::Water {
+            tool.water_panel(ui, count, edit);
+            return;
         }
         let generator = area_ops::GENERATORS.iter().any(|g| g.0 == s.op);
         if generator || matches!(s.op, Op::Noise | Op::Raise) {
@@ -757,6 +919,48 @@ pub fn chunk_panel(ui: &mut egui::Ui, tool: &mut AreaTool, edit: &mut TerrainEdi
 }
 
 impl AreaTool {
+    fn water_of(&self, edit: &TerrainEdit, streaming: &WorldStreaming) -> WaterOf {
+        (edit.options.masks.serial, (edit.revision, streaming.cross.serial), self.water.settings, self.feather)
+    }
+
+    /// Settings, preview and progress of the water erosion.
+    fn water_panel(&mut self, ui: &mut egui::Ui, count: usize, edit: &mut TerrainEdit) {
+        let w = &mut self.water.settings;
+        ui.add(egui::Slider::new(&mut w.strength, 0.1..=4.0).logarithmic(true).text("Strength"))
+            .on_hover_text("How deep the streams cut.");
+        ui.add(egui::Slider::new(&mut w.spacing, 16.0..=120.0).logarithmic(true).suffix(" m").fixed_decimals(0).text("Valley spacing"));
+        ui.add(egui::Slider::new(&mut w.settle, 0.0..=1.0).text("Settling"))
+            .on_hover_text("How much of the ground carried away stays at the foot of the slopes.");
+        ui.add(egui::Slider::new(&mut w.soften, 0.0..=1.0).text("Roundness"));
+        ui.add(egui::Slider::new(&mut w.talus, 20.0..=75.0).suffix("\u{b0}").fixed_decimals(0).text("Steepest slope"));
+        if ui.button("Another variation").clicked() { w.seed = w.seed.wrapping_add(1); }
+        ui.horizontal(|ui| {
+            ui.add_enabled(count > 0, egui::Checkbox::new(&mut self.water.preview, "Preview"))
+                .on_hover_text("Shows the result on the ground. Nothing is changed until Apply.");
+            if ui.add_enabled(count > 0, egui::Button::new("Apply")).clicked() {
+                self.request = Some(Request::Apply);
+            }
+        });
+        if let Some(job) = &self.water.job {
+            let share = job.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0;
+            ui.add(egui::ProgressBar::new(share).text("Computing"));
+            ui.ctx().request_repaint();
+        } else if self.water.preview {
+            ui.small("Preview: not applied yet.");
+        }
+        if count == 0 { ui.small("Select ground first, for example with Whole tile."); }
+        if edit.options.masks.traces.is_some() {
+            ui.separator();
+            ui.label("Paint the texture chosen in Paint where the ground is");
+            ui.horizontal(|ui| {
+                for (trace, name, help) in Traces::ALL {
+                    if ui.button(name).on_hover_text(help).clicked() { self.request = Some(Request::PaintTrace(trace)); }
+                }
+            });
+            ui.small("The same traces can limit brushes: see Brush masks of any brush.");
+        }
+    }
+
     /// The file of a library entry.
     fn entry(&self, index: usize) -> Option<PathBuf> {
         self.library.as_ref()?.get(index).map(|e| e.path.clone())
@@ -798,6 +1002,7 @@ pub fn show(mut state: ResMut<crate::ParaWorldState>, mut edit: ResMut<TerrainEd
         };
         if !text.is_empty() { state.status = text.into(); }
     }
+    let state = &mut *state;
     let tool = &mut state.area;
     let serial = edit.options.masks.serial;
     let revision = edit.revision;
@@ -830,6 +1035,21 @@ pub fn show(mut state: ResMut<crate::ParaWorldState>, mut edit: ResMut<TerrainEd
     }
     for &(a, b) in &tool.outline.2 {
         gizmos.line(a, b, Color::srgb(0.3, 0.75, 1.0));
+    }
+
+    if state.mode == 16 && tool.settings.op == Op::Water {
+        let of = tool.water_of(edit, &streaming);
+        let feather = tool.feather;
+        tool.water.update(of, || {
+            let selection = edit.options.masks.selection.clone();
+            let ground = gather(padded(selection.iter())?, edit, &mut paint, &mut streaming);
+            Some((area_ops::weights(&selection, feather), ground))
+        });
+        if let Some(done) = tool.water.done.as_ref().filter(|d| d.of == of) {
+            if tool.water.apply { tool.request = Some(Request::Apply); }
+            else if tool.water.preview { state.ground_preview.show(&done.heights); }
+        }
+        return;
     }
 
     let at = (tool.placing && tool.copied.is_some()).then_some(tool.cursor).flatten()
@@ -917,6 +1137,80 @@ mod tests {
         edit.begin_stroke(to);
         edit.brush_ext(to, 10.0, 1.0, 1.0, 0.0, 0.1, crate::terrain_edit::BrushMode::Raise, 0, None, false);
         assert!((edit.surface_height(to).unwrap() - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_trace_is_painted_with_the_chosen_texture() {
+        let area = RawArea::from_bytes(AreaBuilder::flat(10.0, 0).build().unwrap()).unwrap();
+        let mut edit = TerrainEdit::default();
+        edit.load(std::path::Path::new("trace-test.area"), &area, Vec2::splat(256.0));
+        let (mut paint, mut streaming) = (TerrainPaint::default(), WorldStreaming::default());
+        let pixels: Vec<u8> = [255, 0, 0, 0].repeat(1024 * 1024);
+        paint.load(&area, &pixels, Vec2::splat(256.0)).unwrap();
+        // A stream along x = 60 m; everything else only worn.
+        edit.options.masks.traces = Some(Arc::new(area_ops::rectangle(Vec2::splat(40.0), Vec2::splat(80.0)).into_iter()
+            .map(|k| (k, Trace { worn: 1.0, settled: 0.0, stream: if (29..=31).contains(&k.0) { 1.0 } else { 0.0 } }))
+            .collect()));
+        assert!(!paint_trace(Traces::Settled, 99, &mut edit, &mut paint, &mut streaming));
+        assert!(paint_trace(Traces::Streams, 99, &mut edit, &mut paint, &mut streaming));
+        let share = |paint: &TerrainPaint, x: f32| paint.texel_at(Vec2::new(x, 60.25)).unwrap().iter()
+            .find(|l| l.0 == 99).map_or(0.0, |l| l.1);
+        assert!(share(&paint, 60.25) > 0.95, "{}", share(&paint, 60.25));
+        assert_eq!((share(&paint, 50.25), share(&paint, 70.25)), (0.0, 0.0));
+        assert!(paint_trace(Traces::Worn, 99, &mut edit, &mut paint, &mut streaming));
+        assert!(share(&paint, 50.25) > 0.95);
+    }
+
+    /// Computed in the background, applied as one step.
+    #[test]
+    fn water_erosion_runs_beside_the_editor_and_leaves_traces() {
+        use crate::terrain_edit::BrushMode;
+        let area = RawArea::from_bytes(AreaBuilder::flat(10.0, 0).build().unwrap()).unwrap();
+        let mut edit = TerrainEdit::default();
+        edit.load(std::path::Path::new("water-test.area"), &area, Vec2::splat(256.0));
+        let (mut paint, mut streaming) = (TerrainPaint::default(), WorldStreaming::default());
+        let middle = Vec2::splat(256.0);
+        change(&mut edit, |points| points.extend(area_ops::rectangle(middle - 90.0, middle + 90.0)));
+        let mut tool = AreaTool::new();
+        tool.settings.op = Op::Mountain;
+        let hill = tool.patch(None, &mut edit, &mut paint, &mut streaming);
+        assert!(write_heights(&hill, &mut edit, &mut paint, &mut streaming));
+        edit.end_stroke();
+
+        tool.water.preview = true;
+        let of = tool.water_of(&edit, &streaming);
+        let start = std::time::Instant::now();
+        while tool.water.done.is_none() && start.elapsed().as_secs() < 60 {
+            let selection = edit.options.masks.selection.clone();
+            tool.water.update(of, || Some((area_ops::weights(&selection, 8.0),
+                gather(padded(selection.iter())?, &mut edit, &mut paint, &mut streaming))));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let done = tool.water.done.take().expect("finished");
+        assert!(done.of == of && tool.water.job.is_none());
+        let before = edit.grid().unwrap().heights;
+        assert!(write_heights(&done.heights, &mut edit, &mut paint, &mut streaming));
+        edit.end_stroke();
+        assert!(tool.water_of(&edit, &streaming) != of, "the old result no longer counts");
+        assert_ne!(before, edit.grid().unwrap().heights);
+
+        // A brush that keeps to the streams leaves the ground between them.
+        edit.options.masks.traces = Some(done.traces.clone());
+        edit.options.masks.trace = Traces::Streams;
+        let eroded = edit.grid().unwrap().heights;
+        edit.begin_stroke(middle);
+        edit.brush_ext(middle, 80.0, 20.0, 1.0, 0.0, 0.2, BrushMode::Raise, 0, None, false);
+        edit.end_stroke();
+        let after = edit.grid().unwrap().heights;
+        let (mut wet, mut dry) = (0, 0);
+        for (i, (a, b)) in after.iter().zip(&eroded).enumerate() {
+            if a == b { continue; }
+            let key = ((i % 257) as i32, (i / 257) as i32);
+            if done.traces.get(&key).is_some_and(|t| t.stream > 0.15) { wet += 1; } else { dry += 1; }
+        }
+        assert!(wet > 20 && dry == 0, "{wet} {dry}");
+        assert!(edit.undo() && edit.undo());
+        assert_eq!(before, edit.grid().unwrap().heights);
     }
 
     /// A copy laid over the border of two tiles leaves one shared border.

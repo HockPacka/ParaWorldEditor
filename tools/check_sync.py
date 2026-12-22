@@ -4,7 +4,7 @@
   python tools/check_sync.py [--client <game folder>] [--json|--tsv]
 
 For every map folder in <game>/Map this checks: the world row in World.tbl (client copy and
-server copy), the terrain in the server's <map>.nfmap, whether the loose files are packed into
+server copy), the terrain in the server's <map>.nfmap (Bezgelor: <map>.bzt), whether the loose files are packed into
 the client archive, whether the changed tables reached the server, and whether the running
 world server started after the last change. Each line is "OK", "WARN" or "FAIL" plus a text.
 Nothing is changed.
@@ -62,7 +62,7 @@ def world_rows(data):
 
 def main():
     kind, folder = server_config.load()
-    add('OK' if kind == 'nexusforever' else 'WARN', server_config.explain(), 'Server')
+    add('OK' if kind in ('nexusforever', 'bezgelor') else 'WARN', server_config.explain(), 'Server')
     if not os.path.isfile(os.path.join(GAME, 'Patch', 'ClientData.archive')):
         add('FAIL', 'Game folder %s is not a client (Patch/ClientData.archive is missing).' % GAME, 'Client')
         return
@@ -84,6 +84,28 @@ def main():
     client_rows = world_rows(read(client_world)) if os.path.isfile(client_world) else {}
     server_rows = world_rows(read(server_world)) if server_world and os.path.isfile(server_world) else {}
     server_maps = server_config.maps()
+    bezgelor = None
+    if kind == 'bezgelor':
+        import bezgelor_sync
+        _, data, terrain = bezgelor_sync.folders()
+        bezgelor = {'data': data, 'terrain': terrain, 'loose': bezgelor_sync.loose_areas(GAME)}
+        missing = bezgelor_sync.missing_core(data)
+        if missing:
+            add('FAIL', 'The game data is missing in %s (%s): File > Settings > Prepare Bezgelor data.' % (
+                data, ', '.join(missing)), 'Server')
+        else:
+            add('OK', 'Game data in %s' % data, 'Server')
+        lacking = bezgelor_sync.missing_terrain(terrain)
+        if lacking:
+            add('WARN', 'No terrain for %d of the client\'s maps (%s ...): File > Settings > Prepare Bezgelor data.' % (
+                len(lacking), ', '.join(lacking[:3])), 'Server')
+        try:
+            with open(os.path.join(data, 'World.json'), encoding='utf-8') as f:
+                rows = json.load(f)
+            rows = rows if isinstance(rows, list) else next(v for v in rows.values() if isinstance(v, list))
+            server_rows = {r['assetPath'].lower(): r['ID'] for r in rows if r.get('assetPath')}
+        except (OSError, ValueError, StopIteration):
+            server_rows = {}
     newest_change = 0.0
 
     for name in names:
@@ -99,7 +121,7 @@ def main():
                 'or run tools/register_world.py.', name)
         else:
             add('OK', 'World %d in the client table' % world, name)
-            if kind == 'nexusforever':
+            if kind in ('nexusforever', 'bezgelor'):
                 if server_rows.get(asset) == world:
                     add('OK', 'World %d is also in the server table' % world, name)
                 else:
@@ -126,6 +148,13 @@ def main():
                     else:
                         add('OK', 'Server terrain matches all %d tile(s)' % len(tiles), name)
                 newest_change = max(newest_change, os.path.getmtime(target))
+        if bezgelor:
+            if not os.path.isfile(os.path.join(bezgelor['terrain'], name + '.bzt')):
+                add('FAIL', 'The server has no terrain for this map: sync.', name)
+            elif bezgelor_sync.handed_over(bezgelor['terrain'], name) != bezgelor['loose'].get(name):
+                add('FAIL', 'The server terrain is not from the saved tiles: sync.', name)
+            else:
+                add('OK', 'Server terrain matches all %d tile(s)' % len(tiles), name)
         # 3. client archive
         later = [os.path.basename(p) for p in tiles.values() if packed_at is None or os.path.getmtime(p) > packed_at]
         listed = any(p.startswith('map/' + name.lower() + '/') for p in packed)
@@ -138,6 +167,13 @@ def main():
             add('OK', 'Packed into the client archive', name)
 
     # 4. tables
+    if bezgelor:
+        own = {t: bezgelor_sync.checksum(os.path.join(GAME, 'DB', t)) for t in ws_mods.SERVER_TABLES
+               if os.path.isfile(os.path.join(GAME, 'DB', t))}
+        if own and bezgelor_sync.tables_handed_over(bezgelor['data']) != own:
+            add('FAIL', 'Changed tables did not reach the server: sync.', 'Tables')
+        elif own:
+            add('OK', 'The server has all %d changed tables' % len(own), 'Tables')
     for table in ws_mods.SERVER_TABLES:
         own = os.path.join(GAME, 'DB', table)
         if not os.path.isfile(own):
@@ -165,6 +201,16 @@ def main():
             add('WARN', 'The world server started before the latest change: restart it (Server menu).', 'Server')
         else:
             add('OK', 'The world server started after the latest change', 'Server')
+    elif bezgelor:
+        import bezgelor_server
+        if not bezgelor_server.listening():
+            add('WARN', 'Bezgelor is not running (Play or Server > Restart starts it).', 'Server')
+        elif bezgelor_server.up_to_date():
+            add('OK', 'Bezgelor has read the latest data', 'Server')
+        elif bezgelor_server.ask('ping'):
+            add('WARN', 'Bezgelor started before the latest change: Play restarts it.', 'Server')
+        else:
+            add('WARN', 'Bezgelor runs without the latest data. ' + bezgelor_server.BY_HAND, 'Server')
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ Requires Rust stable (1.95+). From the repository root:
 
     cargo run -- "../WildStarModelStudio/demo/Hills.area"
 
-Without an argument the bundled example Hills.area is opened automatically if it exists. To load your own file, choose **File → Open AREA...**, paste the original `.area` filename, then click **Load AREA**. Select **View → 3D AREA View** to return from static screenshot comparison mode.
+Without an argument the bundled example Hills.area is opened automatically if it exists. To load your own file, choose **File → Open file...** and choose the `.area` file. Select **View → 3D AREA View** to return from static screenshot comparison mode.
 
 ## Camera controls
 

@@ -76,7 +76,7 @@ pub fn render_thumbnails(
         thumbs.done.insert(job.path, Thumb::Ready(id));
     }
 
-    let Some(index) = client.index.as_ref() else { return };
+    let Some(index) = client.index.as_deref() else { return };
     let Some(slot) = thumbs.jobs.iter().position(Option::is_none) else { return };
     let busy = |path: &str| thumbs.jobs.iter().flatten().any(|j| j.path == path);
     let Some(path) = thumbs.wanted.iter().find(|p| !thumbs.done.contains_key(*p) && !busy(p)).cloned() else {

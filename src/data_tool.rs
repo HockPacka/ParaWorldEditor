@@ -93,7 +93,27 @@ fn swap(edits: &mut TerrainData, data: &TerrainData, area: Option<&RawArea>) -> 
     before
 }
 
+/// `area` with holes and marks. They are written into the bytes of its file,
+/// so whatever was painted since then in memory is carried over.
+fn patched(area: &RawArea, data: &TerrainData) -> Result<RawArea, String> {
+    let mut new = RawArea::from_bytes(area.with_terrain_data(data)?)?;
+    let file = RawArea::from_bytes(area.original.clone())?;
+    for ((new, now), file) in new.cells.iter_mut().zip(&area.cells).zip(&file.cells) {
+        let (Some(new), Some(now), Some(file)) = (new, now, file) else { continue };
+        for ((new, now), file) in new.blocks.iter_mut().zip(&now.blocks).zip(&file.blocks) {
+            if new == file { new.clone_from(now); }
+        }
+    }
+    Ok(new)
+}
+
 impl DataTool {
+    /// Changes with every edit, 0 for none.
+    pub fn mark(&self) -> u64 { if self.edits.is_empty() { 0 } else { self.serial } }
+    /// Drop edits and undo steps; the brush settings stay.
+    pub fn forget(&mut self) {
+        *self = Self { kind: self.kind, zone: self.zone, pushes: self.pushes, serial: self.serial + 1, ..Default::default() };
+    }
     pub fn stroking(&self) -> bool {
         !self.stroke.is_empty()
     }
@@ -274,7 +294,7 @@ impl DataTool {
         let mut changed = Vec::new();
         for path in std::mem::take(&mut self.stale) {
             let Some(data) = self.edits.get(&path) else { continue };
-            let patch = |area: &RawArea| area.with_terrain_data(data).and_then(RawArea::from_bytes);
+            let patch = |area: &RawArea| patched(area, data);
             if let Some(tile) = streaming.loaded_tiles.values_mut().find(|t| t.path == path) {
                 match patch(&tile.raw_area) {
                     Ok(area) => {
@@ -369,6 +389,20 @@ pub fn blocked_in<'a>(areas: impl Iterator<Item = (Vec2, &'a RawArea)>, at: Vec2
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_keep_the_textures_painted_since_the_file_was_read() {
+        use wildstar_formats::area::builder::AreaBuilder;
+        let mut area = RawArea::from_bytes(AreaBuilder::flat(0.0, 0).build().unwrap()).unwrap();
+        let slots = area.cells[5].as_mut().unwrap().blocks[1].as_mut().unwrap();
+        slots[..4].copy_from_slice(&120u32.to_le_bytes());
+        let texel = 5 * 64 + 3;
+        let mut data = TerrainData::default();
+        data.texels.insert(texel, (NO_CLUTTER, NO_CLUTTER));
+        let new = patched(&area, &data).unwrap();
+        assert_eq!(new.cells[5].as_ref().unwrap().layers().unwrap()[0], 120);
+        assert_eq!(texel_flag(&new, texel) & NO_CLUTTER, NO_CLUTTER);
+    }
     use wildstar_formats::area::builder::AreaBuilder;
 
     #[test]

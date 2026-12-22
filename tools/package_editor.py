@@ -15,9 +15,9 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = ROOT + os.sep + 'tools'
-PYTHON = ['area_reader', 'bezgelor_sync', 'check_sync', 'make_world_map', 'paraworld_setup', 'register_world',
+PYTHON = ['area_reader', 'bezgelor_server', 'bezgelor_sync', 'check_sync', 'make_world_map', 'parat', 'paraworld_setup', 'register_world',
           'restart_server', 'server_config', 'server_sync', 'tbl_dump', 'update_server_map', 'validate_formats', 'ws_mods']
-SCRIPTS = ['nexusforever_source.ps1', 'play.ps1', 'restart_world_server.ps1', 'send_game_chat.ps1', 'start_debug_client.ps1', 'start_debug_server.ps1']
+SCRIPTS = ['bezgelor_ask.exs', 'nexusforever_source.ps1', 'play.ps1', 'restart_world_server.ps1', 'send_game_chat.ps1', 'start_debug_client.ps1', 'start_debug_server.ps1']
 FOLDERS = ['Halon']
 # Licence and notice files, copied when the checkout has them (the public repository does).
 LEGAL = ['LICENSE', 'COPYRIGHT', 'NOTICE.md', 'README.md']

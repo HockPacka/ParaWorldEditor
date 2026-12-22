@@ -97,7 +97,7 @@ pub fn restart_world_server() {
     let Some(repository) = crate::debug_client::repository() else { return };
     if RESTARTING.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
-        // NexusForever: only its world server; Bezgelor: its scripts (tools/restart_server.py decides).
+        // NexusForever: only its world server; Bezgelor: tools/bezgelor_server.py (tools/restart_server.py decides).
         let mut command = crate::setup::python();
         command.arg(repository.join("tools").join("restart_server.py")).current_dir(&repository);
         #[cfg(windows)]
@@ -109,7 +109,7 @@ pub fn restart_world_server() {
             }
             Ok(out) => {
                 let said = String::from_utf8_lossy(&out.stderr);
-                format!("World server restart FAILED: {}", said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("see tools/restart_server.py"))
+                format!("The server was not restarted: {}", said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("see tools/restart_server.py"))
             }
             Err(e) => format!("World server restart not started: {e}"),
         };
@@ -180,7 +180,7 @@ pub fn start() -> Result<String, String> {
     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(repository.join("tools").join("play.ps1"))
         .arg("-Game").arg(game);
-    // Bezgelor starts and restarts through its own scripts, not through play.ps1.
+    // play.ps1 starts and restarts Bezgelor through tools/bezgelor_server.py.
     if crate::debug_client::server_folder().is_some_and(|f| crate::debug_client::server_kind_of(&f) == "bezgelor") {
         command.arg("-OwnServer");
     }

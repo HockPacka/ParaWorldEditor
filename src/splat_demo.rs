@@ -220,13 +220,14 @@ fn splat_data() -> SplatData {
         authoring_weights: Vec::new(),
         tint: image(tint, MAP, 1, TextureFormat::Rgba8Unorm, 1),
         cell_layers,
-        layers: vec![SplatLayer {
+        layer_side: SIDE,
+        layers: vec![crate::terrain_material::LoadedLayer::from_parts(SplatLayer {
             world_layer: 0,
             repeats_per_meter: 0.25,
             projection: Default::default(),
             height_blend: None,
             material: 0,
-        }; 3],
+        }, true, Default::default()); 3],
         has_normals: true,
         layer_count: 3,
     }

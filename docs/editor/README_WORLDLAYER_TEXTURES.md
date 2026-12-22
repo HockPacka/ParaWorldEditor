@@ -51,7 +51,7 @@ cargo check -p ParaWorldEditor
 cargo fast
 ```
 
-Im Client-Root-Dialog den WildStar-Root auswählen und anschließend über `File -> Open AREA...` eine echte WildStar-`.area`-Datei laden. In `AREA -> Textured` den Materialstatus prüfen.
+Im Client-Root-Dialog den WildStar-Root auswählen und anschließend über `File > Open file...` eine echte WildStar-`.area`-Datei laden. In `AREA -> Textured` den Materialstatus prüfen.
 
 Referenzen: `tools/tbl_dump.py`, `docs/area_format.md`.
 

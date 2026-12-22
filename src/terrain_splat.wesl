@@ -123,6 +123,19 @@ fn fragment(
     var in = vertex_output;
     var pbr_input = pbr_input_from_standard_material(in, is_front);
 
+    // Clay: plain ground under a light of its own, to judge the shape alone.
+    // The light angles lie in surface_options.zw (turn, height above the horizon).
+    if (splat.debug_options.x == 7u) {
+        let n = normalize(in.world_normal);
+        let turn = splat.surface_options.z;
+        let high = splat.surface_options.w;
+        let to_light = vec3<f32>(cos(turn) * cos(high), sin(high), sin(turn) * cos(high));
+        let shade = 0.22 + 0.13 * n.y + 0.75 * max(dot(n, to_light), 0.0);
+        var clay: FragmentOutput;
+        clay.color = vec4<f32>(pow(vec3<f32>(0.80, 0.74, 0.68) * shade, vec3<f32>(2.2)), 1.0);
+        return clay;
+    }
+
     if (splat.enabled != 0u) {
         let uv = in.uv;
         // The native per-cell fractional phase plus scaled cell coordinates
@@ -241,6 +254,9 @@ fn fragment(
             if (use_normals && dot(blended_normal, blended_normal) > 0.000001) {
                 pbr_input.N = normalize(blended_normal);
             }
+        } else {
+            // No texture to draw here: the grey of an empty tile, never the bare white material.
+            pbr_input.material.base_color = vec4<f32>(0.305, 0.305, 0.305, 1.0);
         }
         // Unlit editor diagnostics: render the actual channels without PBR lighting.
         // BC2 alpha is a source attribute, NOT an opacity value.

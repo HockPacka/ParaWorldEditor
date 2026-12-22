@@ -65,6 +65,8 @@ fn defaults() -> Vec<Brush> {
         brush(Terrain, "Fine sculpt", Settings { size: 0.8, power: 0.7, hardness: 0.6, falloff: 0.5, ..d }),
         brush(Terrain, "Wide smooth", Settings { mode: 1, size: 8.0, power: 0.8, ..d }),
         brush(Terrain, "Road bed", Settings { mode: 2, size: 1.2, power: 1.5, hardness: 0.85, falloff: 0.25, ..d }),
+        // Added in library version 3.
+        brush(Terrain, "Strata", Settings { mode: 18, size: 4.0, power: 1.0, hardness: 0.4, ..d }),
         brush(Paint, "Soft edge", Settings { size: 1.0, hardness: 0.0, falloff: 1.0, ..d }),
         brush(Paint, "Medium edge", Settings { size: 1.0, hardness: 0.5, falloff: 0.6, ..d }),
         brush(Paint, "Hard edge", Settings { size: 1.0, hardness: 0.95, falloff: 0.1, ..d }),
@@ -106,7 +108,7 @@ fn parse_line(text: &str) -> Option<Brush> {
         floor: (limits.0 > -100_000.0).then_some(limits.0),
         ceiling: (limits.1 < 100_000.0).then_some(limits.1),
     };
-    Some(Brush { kind, name, settings: Settings { mode: (mode as usize).min(16), size, power, hardness, falloff,
+    Some(Brush { kind, name, settings: Settings { mode: (mode as usize).min(19), size, power, hardness, falloff,
         curve: curve as usize, shape: (shape as usize).min(1), speckle: speckle != 0.0,
         stamp: (stamp as usize).min(STAMPS.len() - 1), shaping } })
 }
@@ -142,8 +144,8 @@ fn folder() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("ParaWorldEditor"))
 }
 
-/// Version 2 brought a few basic brushes (see `NEW_IN_2`).
-const LIBRARY_VERSION: u32 = 2;
+/// Version 2 brought a few basic brushes (see `NEW_IN_2`), version 3 Strata.
+const LIBRARY_VERSION: u32 = 3;
 const NEW_IN_2: &[&str] = &["Dig", "Fine sculpt", "Wide smooth", "Road bed", "Pixel", "Wide blend"];
 
 /// A library saved by an earlier version gets the new brushes once; brushes
@@ -151,7 +153,8 @@ const NEW_IN_2: &[&str] = &["Dig", "Fine sculpt", "Wide smooth", "Road bed", "Pi
 fn add_new_defaults(brushes: &mut Vec<Brush>, saved_version: u32) {
     if saved_version >= LIBRARY_VERSION { return; }
     for brush in defaults() {
-        if NEW_IN_2.contains(&brush.name.as_str()) && !brushes.iter().any(|b| b.name == brush.name && b.kind == brush.kind) {
+        let new = saved_version < 2 && NEW_IN_2.contains(&brush.name.as_str()) || brush.settings.mode == 18;
+        if new && !brushes.iter().any(|b| b.name == brush.name && b.kind == brush.kind) {
             brushes.push(brush);
         }
     }
@@ -205,6 +208,9 @@ fn icon(painter: &egui::Painter, centre: egui::Pos2, brush: &Brush, color: egui:
                 line(&[(-1.0, y), (-0.6, y - 0.4), (-0.3, y + 0.2), (0.1, y - 0.3), (0.5, y + 0.3), (1.0, y - 0.1)]);
             },
             2 => line(&[(-1.0, 0.6), (-0.55, -0.4), (0.55, -0.4), (1.0, 0.6)]),
+            18 => for y in [-0.6, 0.0, 0.6] {
+                line(&[(-1.0, y + 0.1), (-0.3, y + 0.1), (0.0, y - 0.15), (1.0, y - 0.15)]);
+            },
             6 => line(&[(-1.0, 0.7), (-0.6, 0.7), (-0.6, 0.2), (-0.1, 0.2), (-0.1, -0.3), (0.4, -0.3), (0.4, -0.7),
                 (1.0, -0.7)]),
             5 => match s.stamp {

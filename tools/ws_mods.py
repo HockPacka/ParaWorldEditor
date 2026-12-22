@@ -33,6 +33,7 @@ import os
 import shutil
 import struct
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def _original():
@@ -453,6 +454,41 @@ def apply_files():
 
 
 @contextlib.contextmanager
+def alone(wait=300):
+    """Only one program at a time may change the game folder: a save starts a sync in the
+    background and Play starts another one right after it. The second waits for the first.
+    The system drops the lock when its program ends, however it ends."""
+    if not os.path.isdir(DEBUG):
+        yield
+        return
+    with open(os.path.join(DEBUG, 'paraworld_sync.lock'), 'a+b') as f:
+        until, told = time.monotonic() + wait, False
+        while True:
+            try:
+                f.seek(0)
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > until:
+                    raise SystemExit('Another sync of this game folder does not end')
+                if not told:
+                    print('Waiting for the sync that is already running...', flush=True)
+                    told = True
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            if os.name == 'nt':
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextlib.contextmanager
 def archive_named(name):
     global NAME
     before, NAME = NAME, name
@@ -525,4 +561,8 @@ if __name__ == '__main__':
         del arguments[at:at + 2]
     if len(arguments) != 1 or arguments[0] not in commands:
         raise SystemExit(__doc__)
-    commands[arguments[0]]()
+    if arguments[0] in ('apply', 'restore'):
+        with alone():
+            commands[arguments[0]]()
+    else:
+        commands[arguments[0]]()

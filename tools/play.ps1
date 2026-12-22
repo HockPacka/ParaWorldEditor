@@ -2,7 +2,7 @@
 # starts the private client. The world server is restarted when creatures or
 # server tables changed, because it reads both only once.
 param([string]$Game = (Join-Path $PSScriptRoot '..\WildStarDebug'),
-      # The server is not the bundled NexusForever (Bezgelor): it is started and restarted by its own scripts.
+      # The server is Bezgelor: tools/bezgelor_server.py starts and restarts it.
       [switch]$OwnServer)
 $ErrorActionPreference = 'Stop'
 try {
@@ -15,10 +15,9 @@ try {
     $maps = @()
     $restart = (Test-Path $marker) -or (@($packed) + @($maps) -match 'restart the world server')
     if ($OwnServer) {
-        if ($restart) { 'The server has to be restarted to read the changes (editor: Server menu).' }
-        if (-not (Get-NetTCPConnection -State Listen -LocalPort 24000 -ErrorAction SilentlyContinue)) {
-            Write-Host 'No world server answers on port 24000: start your server first, then press Play again.' -ForegroundColor Yellow
-        }
+        # Starts it, or restarts it when it has not read the latest maps, tables or creatures.
+        python (Join-Path $PSScriptRoot 'bezgelor_server.py') ready
+        if ($LASTEXITCODE -ne 0) { throw 'Bezgelor is not ready, the game was not started.' }
     } else {
         if ($restart) {
             $world = Get-Process NexusForever.WorldServer -ErrorAction SilentlyContinue

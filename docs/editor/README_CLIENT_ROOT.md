@@ -16,9 +16,8 @@ Der erfolgreich ausgewählte Root wird lokal in `%LOCALAPPDATA%\ParaWorldEditor\
 
 ## AREA-Datei mit dem Windows Explorer öffnen
 
-**File → Open AREA…** (auch der Button **Open AREA…** im Header) verwendet nun den **nativen Microsoft-Windows-Datei-öffnen-Dialog**, mit WildStar-`.area`-Filter und Ordnernavigation. Der voreingestellte Ordner ist `ClientData\Map`; wenn bereits eine AREA-Datei geladen wurde, wird deren Verzeichnis geöffnet.
+**File → Open file…** (auch der Button **Open AREA…** im Header) verwendet nun den **nativen Microsoft-Windows-Datei-öffnen-Dialog**, mit WildStar-`.area`-Filter und Ordnernavigation. Der voreingestellte Ordner ist `ClientData\Map`; wenn bereits eine AREA-Datei geladen wurde, wird deren Verzeichnis geöffnet.
 
-Optional: **File → Open AREA by path…** öffnet die alte manuelle Pfadeingabe. Vor dem Laden muss ein gültiger Client-Index bereitstehen.
 
 ## Abhängigkeiten
 

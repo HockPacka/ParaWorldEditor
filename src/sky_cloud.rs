@@ -292,7 +292,7 @@ pub(super) fn update_sky_clouds(
     mut materials: ResMut<Assets<CloudMaterial>>,
 ) {
     let (Some(index), Some(evaluated), Ok(camera)) =
-        (client.index.as_ref(), sky.current_evaluated.as_ref(), camera.single())
+        (client.index.as_deref(), sky.current_evaluated.as_ref(), camera.single())
     else {
         hide_all(&field, &mut commands);
         return;

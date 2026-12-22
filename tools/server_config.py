@@ -5,9 +5,9 @@ The editor works with two folders: the WildStar client (paraworld_game_folder.tx
 and the server. The server is described by `paraworld_server.json` in the
 repository folder (or the environment variable PARAWORLD_SERVER for the folder):
 
-    {"kind": "nexusforever", "folder": "D:/path/to/NexusForever/Source/NexusForever.WorldServer"}
+    {"kind": "bezgelor", "folder": "D:/path/to/bezgelor"}
 
-`kind` is optional; it is guessed from the folder. Supported:
+The kind is recognised by the folder; `kind` only counts where that fails. Supported:
   nexusforever  tables in <build>/tbl, terrain in <build>/map/<Map>.nfmap
   bezgelor      JSON tables and <Map>.bzt/.bzz in its data/terrain directories (bezgelor_sync.py);
                 "data" and "terrain" in the config name them (default ~/.local/share/bezgelor)
@@ -18,7 +18,10 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG = os.path.join(ROOT, 'paraworld_server.json')
-DEFAULT = os.path.join(ROOT, 'NexusForever', 'Source', 'NexusForever.WorldServer')
+# Without a choice: the Bezgelor beside the editor, else the NexusForever there.
+DEFAULT = os.path.join(ROOT, 'bezgelor')
+if not os.path.isdir(os.path.join(DEFAULT, 'apps', 'bezgelor_data')):
+    DEFAULT = os.path.join(ROOT, 'NexusForever', 'Source', 'NexusForever.WorldServer')
 
 
 def config():
@@ -33,20 +36,58 @@ def config():
 def load():
     """(kind, folder) of the configured server."""
     config_ = config()
-    folder = os.environ.get('PARAWORLD_SERVER') or config_.get('folder') or DEFAULT
-    # The folder of the whole NexusForever checkout is as good as its world server folder.
-    inner = os.path.join(folder, 'Source', 'NexusForever.WorldServer')
-    if os.path.isdir(inner):
-        folder = inner
-    return (config_.get('kind') or detect(folder)).lower(), os.path.abspath(folder)
+    folder = find(os.path.abspath(os.environ.get('PARAWORLD_SERVER') or config_.get('folder') or DEFAULT))
+    kind = detect(folder)
+    return (config_.get('kind') or kind).lower() if kind == 'unknown' else kind, folder
+
+
+def certain(folder):
+    """The kind by what only this server has, or None."""
+    for data in [os.path.join(folder, 'apps', 'bezgelor_data')] + glob.glob(
+            os.path.join(glob.escape(folder), 'lib', 'bezgelor_data-*')):
+        if os.path.isdir(os.path.join(data, 'priv', 'data')):
+            return 'bezgelor'
+    if any(os.path.isfile(os.path.join(folder, n)) for n in (
+            'WorldServer.json', 'WorldServer.example.json', 'NexusForever.WorldServer.csproj',
+            'NexusForever.WorldServer.exe', 'NexusForever.WorldServer.dll')):
+        return 'nexusforever'
+    return None
 
 
 def detect(folder):
+    if certain(folder):
+        return certain(folder)
     if os.path.isfile(os.path.join(folder, 'mix.exs')) or os.path.isdir(os.path.join(folder, 'apps')):
         return 'bezgelor'
-    if os.path.isdir(os.path.join(folder, 'bin')) or glob.glob(os.path.join(folder, 'NexusForever.WorldServer*')):
+    if os.path.isdir(os.path.join(folder, 'bin')) or os.path.isdir(os.path.join(folder, 'tbl')):
         return 'nexusforever'
     return 'unknown'
+
+
+def find(chosen):
+    """The server folder meant by `chosen`: itself, one below it or one it lies in
+    (same order as find_server in the editor)."""
+    def inner(folder):
+        return os.path.join(folder, 'Source', 'NexusForever.WorldServer')
+    places = [inner(chosen), chosen]
+    above = chosen
+    for _ in range(5):
+        if os.path.dirname(above) == above:
+            break
+        above = os.path.dirname(above)
+        places.append(above)
+    for place in places:
+        if certain(place):
+            return place
+    try:
+        below = sorted(e.path for e in os.scandir(chosen) if e.is_dir())
+    except OSError:
+        below = []
+    for folder in below:
+        for place in (inner(folder), folder):
+            if certain(place):
+                return place
+    return chosen
 
 
 def nexusforever_builds(folder):

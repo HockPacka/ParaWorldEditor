@@ -1,10 +1,12 @@
 //! What steers a brush besides its own shape: masks that limit where it acts,
 //! the way a stroke follows the mouse, symmetry, and the stamp shapes.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::prelude::*;
 
+use crate::erosion::Trace;
+use crate::patch::Patch;
 use crate::terrain_edit::StampShape;
 use crate::terrain_tools::{self, NoiseKind};
 
@@ -12,6 +14,43 @@ const SIDE: usize = 257;
 /// Degrees and metres over which a mask fades out beyond its range.
 const SOFT_SLOPE: f32 = 3.0;
 const SOFT_HEIGHT: f32 = 2.0;
+
+/// Which trace of water erosion a brush keeps to.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Hash)]
+pub enum Traces {
+    #[default]
+    Any,
+    Worn,
+    Settled,
+    Streams,
+}
+
+impl Traces {
+    pub const ALL: [(Traces, &str, &str); 3] = [(Traces::Worn, "worn", "Ground the water took away"),
+        (Traces::Settled, "settled", "Ground the water left behind"),
+        (Traces::Streams, "streams", "Where water runs")];
+
+    pub fn of(self, trace: &Trace) -> f32 {
+        let value = match self {
+            Traces::Any => return 1.0,
+            Traces::Worn => trace.worn,
+            Traces::Settled => trace.settled,
+            Traces::Streams => trace.stream,
+        };
+        // Faint traces drop out, clear ones count fully.
+        let t = ((value - 0.15) / 0.45).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Which bends of the ground a brush may touch.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Curve {
+    #[default]
+    Any,
+    Edges,
+    Hollows,
+}
 
 #[derive(Clone)]
 pub struct Masks {
@@ -21,6 +60,14 @@ pub struct Masks {
     pub height: [f32; 2],
     pub texture_on: bool,
     pub texture: u32,
+    pub curve: Curve,
+    /// How far the ground is compared around a point, in metres.
+    pub curve_size: f32,
+    /// How sharp an edge or hollow must be to count fully, as rise per metre.
+    pub curve_least: f32,
+    /// What the last water erosion did, per 2 m point. Editor only.
+    pub traces: Option<Arc<HashMap<(i32, i32), Trace>>>,
+    pub trace: Traces,
     /// Ground no brush may change, as 2 m points in world space. Editor only,
     /// gone when the editor closes.
     pub protected: Arc<HashSet<(i32, i32)>>,
@@ -34,7 +81,8 @@ pub struct Masks {
 impl Default for Masks {
     fn default() -> Self {
         Self { slope_on: false, slope: [0.0, 30.0], height_on: false, height: [-1000.0, -900.0],
-            texture_on: false, texture: 0, protected: Default::default(),
+            texture_on: false, texture: 0,
+            curve: Curve::Any, curve_size: 8.0, curve_least: 0.1, traces: None, trace: Traces::Any, protected: Default::default(),
             selection: Default::default(), selection_limits: false, serial: 0 }
     }
 }
@@ -78,10 +126,11 @@ impl Masks {
 
     /// How strongly a brush may act on each height point of a tile, from the
     /// heights as they were when the stroke began. `None` when nothing limits it.
-    /// The texture mask is applied on top by `with_texture`.
+    /// `with_texture` and `with_curve` apply their masks on top.
     pub fn grid(&self, heights: &[f32], origin: Vec2) -> Option<Vec<f32>> {
         let inside = self.selection_limits && !self.selection.is_empty();
-        if !(self.slope_on || self.height_on || self.texture_on || inside || !self.protected.is_empty()) {
+        let traces = self.traces.as_ref().filter(|_| self.trace != Traces::Any);
+        if !(self.slope_on || self.height_on || self.texture_on || self.curve != Curve::Any || traces.is_some() || inside || !self.protected.is_empty()) {
             return None;
         }
         if heights.len() != SIDE * SIDE { return None; }
@@ -91,9 +140,62 @@ impl Masks {
             if self.slope_on { weight *= band(slope_at(heights, x, z), self.slope, SOFT_SLOPE); }
             if self.height_on { weight *= band(heights[i], self.height, SOFT_HEIGHT); }
             let at = point(origin, x, z);
+            if let Some(traces) = traces {
+                weight *= traces.get(&key(at)).map_or(0.0, |t| self.trace.of(t));
+            }
             if self.is_protected(at) || inside && !self.selection.contains(&key(at)) { weight = 0.0; }
             weight
         }).collect())
+    }
+
+    /// Points of ground needed around a tile for `with_curve`.
+    pub fn curve_margin(&self) -> i32 { (self.curve_size / 2.0).round().max(1.0) as i32 + 1 }
+
+    /// Keep the weight only on edges or in hollows. `ground` holds the tile and
+    /// `curve_margin` points around it, so tile borders leave no trace.
+    pub fn with_curve(&self, mask: &mut [f32], origin: Vec2, ground: &Patch) {
+        if self.curve == Curve::Any { return; }
+        let reach = self.curve_margin() - 1;
+        let corner = key(point(origin, 0, 0));
+        // Opposite points come in pairs, so an even slope counts as flat.
+        let mut ring: Vec<(i32, i32)> = (0..8).map(|n| {
+            let d = Vec2::from_angle(std::f32::consts::PI * n as f32 / 8.0) * reach as f32;
+            (d.x.round() as i32, d.y.round() as i32)
+        }).collect();
+        ring.sort_unstable();
+        ring.dedup();
+        let read = |x: i32, z: i32| {
+            let (x, z) = (x - ground.low.0, z - ground.low.1);
+            let side = ground.side as i32;
+            if !(0..side).contains(&x) || !(0..side).contains(&z) { return None; }
+            let height = ground.base[(z * side + x) as usize];
+            (!height.is_nan()).then_some(height)
+        };
+        for (i, weight) in mask.iter_mut().enumerate() {
+            if *weight <= 0.0 { continue; }
+            let (x, z) = (corner.0 + (i % SIDE) as i32, corner.1 + (i / SIDE) as i32);
+            let Some(here) = read(x, z) else { continue };
+            let (sum, count) = ring.iter()
+                .filter_map(|&(dx, dz)| Some((read(x + dx, z + dz)? + read(x - dx, z - dz)?) * 0.5))
+                .fold((0.0, 0), |(sum, count), pair| (sum + pair, count + 1));
+            if count == 0 { *weight = 0.0; continue; }
+            let above = (here - sum / count as f32) / (reach as f32 * 2.0);
+            let bend = if self.curve == Curve::Edges { above } else { -above };
+            // Starts at half the sharpness that counts fully.
+            let t = (bend / self.curve_least.max(0.001) * 2.0 - 1.0).clamp(0.0, 1.0);
+            *weight *= t * t * (3.0 - 2.0 * t);
+        }
+    }
+
+    /// Changes whenever a mask that depends on the ground does, for overlays.
+    pub fn signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        (self.slope_on, self.height_on, self.curve as u8, self.selection_limits, self.serial, self.trace).hash(&mut hash);
+        for value in [self.slope[0], self.slope[1], self.height[0], self.height[1], self.curve_size, self.curve_least] {
+            value.to_bits().hash(&mut hash);
+        }
+        hash.finish()
     }
 
     /// Keep the weight only where `coverage` finds the chosen texture.
@@ -181,6 +283,16 @@ pub struct Stroke {
     count: u32,
 }
 
+/// How closely the dabs of a brush follow each other.
+#[derive(Clone, Copy, Default)]
+pub struct Pace {
+    /// Least metres between two dabs, 0 for brushes that also work while
+    /// standing still.
+    pub every: f32,
+    /// Most seconds one dab stands for, 0 for no limit.
+    pub tick: f32,
+}
+
 /// One dab of a stroke.
 pub struct Step {
     pub at: Vec2,
@@ -204,8 +316,10 @@ impl Stroke {
         self.last = None;
     }
 
-    /// The dab for this frame, if one is due.
-    pub fn advance(&mut self, cursor: Vec2, radius: f32, dt: f32) -> Option<Step> {
+    /// The dabs for this frame. A fast movement is filled with dabs along the
+    /// way, which share its time.
+    pub fn advance(&mut self, cursor: Vec2, radius: f32, dt: f32, pace: Pace) -> Vec<Step> {
+        const MOST: f32 = 64.0;
         let at = match self.at {
             Some(at) if self.steady > 0.0 => {
                 let rest = cursor - at;
@@ -214,21 +328,43 @@ impl Stroke {
             _ => cursor,
         };
         self.at = Some(at);
-        let moved = self.last.map_or(Vec2::ZERO, |last| at - last);
-        if self.spacing > 0.0 && self.last.is_some() && moved.length() < self.spacing { return None; }
-        self.last = Some(at);
-        self.count = self.count.wrapping_add(1);
-        let offset = if self.jitter > 0.0 {
-            let angle = random(self.count * 3) * std::f32::consts::TAU;
-            Vec2::from_angle(angle) * random(self.count * 3 + 1).sqrt() * self.jitter * radius
-        } else { Vec2::ZERO };
-        Some(Step {
-            at: at + offset,
-            // A spaced dab stands for a tenth of a second of holding the button.
-            dt: if self.spacing > 0.0 { 0.1 } else { dt },
-            moved,
-            turn: if self.spin { random(self.count * 3 + 2) * std::f32::consts::TAU } else { 0.0 },
-        })
+        let every = pace.every.max(self.spacing);
+        let ticks = if pace.tick > 0.0 { (dt / pace.tick - 0.01).ceil() } else { 1.0 };
+        let (moved, count) = match self.last {
+            None => (Vec2::ZERO, if every > 0.0 { 1.0 } else { ticks.clamp(1.0, MOST) }),
+            Some(last) => {
+                let way = at - last;
+                if every > 0.0 {
+                    let count = (way.length() / every).floor().min(MOST);
+                    if count < 1.0 { return Vec::new(); }
+                    // What is left of the way stays for the next frame.
+                    let step = if count < MOST { way.normalize_or_zero() * every } else { way / count };
+                    (step, count)
+                } else {
+                    let count = (way.length() / (radius * 0.2).max(0.5)).ceil().max(ticks).clamp(1.0, MOST);
+                    (way / count, count)
+                }
+            }
+        };
+        let start = self.last.unwrap_or(at);
+        self.last = Some(start + moved * count);
+        // A dab stands for the middle of its piece of the way, so few long pieces
+        // lie where many short ones do.
+        let middle = if every > 0.0 { 0.0 } else { 0.5 };
+        (1..=count as u32).map(|k| {
+            self.count = self.count.wrapping_add(1);
+            let offset = if self.jitter > 0.0 {
+                let angle = random(self.count * 3) * std::f32::consts::TAU;
+                Vec2::from_angle(angle) * random(self.count * 3 + 1).sqrt() * self.jitter * radius
+            } else { Vec2::ZERO };
+            Step {
+                at: start + moved * (k as f32 - middle) + offset,
+                // A spaced dab stands for a tenth of a second of holding the button.
+                dt: if self.spacing > 0.0 { 0.1 } else { dt / count },
+                moved,
+                turn: if self.spin { random(self.count * 3 + 2) * std::f32::consts::TAU } else { 0.0 },
+            }
+        }).collect()
     }
 }
 
@@ -301,13 +437,21 @@ mod tests {
         let radial = Symmetry { mirror: Mirror::Radial, count: 4, ..Default::default() };
         assert!(radial.points(Vec2::X * 10.0, Vec2::ZERO)[1].distance(Vec2::Y * 10.0) < 0.001);
         let mut stroke = Stroke { spacing: 5.0, ..Default::default() };
-        assert!(stroke.advance(Vec2::ZERO, 10.0, 0.016).is_some());
-        assert!(stroke.advance(Vec2::X * 2.0, 10.0, 0.016).is_none());
-        assert_eq!(stroke.advance(Vec2::X * 6.0, 10.0, 0.016).unwrap().moved, Vec2::X * 6.0);
+        assert_eq!(stroke.advance(Vec2::ZERO, 10.0, 0.016, Pace::default()).len(), 1);
+        assert!(stroke.advance(Vec2::X * 2.0, 10.0, 0.016, Pace::default()).is_empty());
+        let places: Vec<Vec2> = stroke.advance(Vec2::X * 12.0, 10.0, 0.016, Pace::default()).iter().map(|s| s.at).collect();
+        assert_eq!(places, [Vec2::X * 5.0, Vec2::X * 10.0]);
         let mut steady = Stroke { steady: 4.0, ..Default::default() };
-        steady.advance(Vec2::ZERO, 10.0, 0.016);
-        assert_eq!(steady.advance(Vec2::X * 3.0, 10.0, 0.016).unwrap().at, Vec2::ZERO);
-        assert_eq!(steady.advance(Vec2::X * 10.0, 10.0, 0.016).unwrap().at, Vec2::X * 6.0);
+        steady.advance(Vec2::ZERO, 10.0, 0.016, Pace::default());
+        assert_eq!(steady.advance(Vec2::X * 3.0, 10.0, 0.016, Pace::default()).last().unwrap().at, Vec2::ZERO);
+        steady.advance(Vec2::X * 10.0, 10.0, 0.016, Pace::default());
+        assert_eq!(steady.last, Some(Vec2::X * 6.0));
+        // A leap in one frame is filled, and its dabs share the time of the frame.
+        let mut fast = Stroke::default();
+        fast.advance(Vec2::ZERO, 10.0, 0.05, Pace::default());
+        let steps = fast.advance(Vec2::X * 40.0, 10.0, 0.05, Pace::default());
+        assert!(steps.windows(2).all(|p| p[0].at.distance(p[1].at) <= 2.01));
+        assert!((steps.iter().map(|s| s.dt).sum::<f32>() - 0.05).abs() < 1e-5);
     }
 
     #[test]
@@ -393,5 +537,42 @@ mod brush_tests {
         edit.begin_stroke(at);
         for _ in 0..80 { dab(&mut edit, at, BrushMode::Plane); }
         assert!((edit.surface_height(at).unwrap() - (top + 10.0)).abs() < 0.5);
+    }
+
+    /// Ground of two tiles side by side: a roof with a crest at `crest` metres
+    /// and a trough 60 m east of it, on a slope towards +Z.
+    fn curve_mask(curve: Curve, crest: f32, east: bool) -> Vec<f32> {
+        let masks = Masks { curve, ..Default::default() };
+        let origin = if east { Vec2::new(512.0, 0.0) } else { Vec2::ZERO };
+        let margin = masks.curve_margin();
+        let low = key(point(origin, 0, 0));
+        let mut ground = Patch::new((low.0 - margin, low.1 - margin), SIDE + 2 * margin as usize);
+        for i in 0..ground.now.len() {
+            let x = (ground.low.0 + (i % ground.side) as i32) as f32 * 2.0 - crest;
+            let z = (ground.low.1 + (i / ground.side) as i32) as f32 * 2.0;
+            let roof = if x < 60.0 { -x.abs() } else { x - 120.0 };
+            let height = roof * 0.7 + z * 0.4;
+            ground.put(i, height, height, 0.0, 1.0);
+        }
+        let mut mask = masks.grid(&vec![0.0; SIDE * SIDE], origin).unwrap();
+        masks.with_curve(&mut mask, origin, &ground);
+        mask
+    }
+
+    #[test]
+    fn the_curve_mask_finds_edges_and_hollows_across_a_tile_border() {
+        let at = |mask: &[f32], x: f32| mask[128 * SIDE + (x / 2.0) as usize];
+        let edges = curve_mask(Curve::Edges, 0.0, false);
+        let hollows = curve_mask(Curve::Hollows, 0.0, false);
+        // An even slope is neither.
+        assert_eq!((at(&edges, 256.0), at(&edges, 286.0), at(&edges, 316.0)), (1.0, 0.0, 0.0));
+        assert_eq!((at(&hollows, 256.0), at(&hollows, 286.0), at(&hollows, 316.0)), (0.0, 0.0, 1.0));
+        // The crest on the border looks the same from both tiles.
+        let (west, east) = (curve_mask(Curve::Edges, 256.0, false), curve_mask(Curve::Edges, 256.0, true));
+        for z in 0..SIDE {
+            assert_eq!(west[z * SIDE + SIDE - 1], 1.0);
+            assert_eq!(east[z * SIDE], 1.0);
+            assert_eq!(west[z * SIDE + SIDE - 2], east[z * SIDE + 1]);
+        }
     }
 }

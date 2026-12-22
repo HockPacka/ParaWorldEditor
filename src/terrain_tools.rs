@@ -9,6 +9,38 @@ pub enum PathApply { Bake, NewLayer, UpdateLayer }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum NoiseKind { #[default] Fbm, Ridged }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct Strata {
+    pub thickness: f32,
+    pub dip: f32,
+    pub towards: f32,
+    pub relief: f32,
+    /// Slopes flatter than this stay as they are, in degrees.
+    pub slope: f32,
+}
+
+impl Default for Strata {
+    fn default() -> Self { Self { thickness: 8.0, dip: 4.0, towards: 30.0, relief: 0.7, slope: 25.0 } }
+}
+
+impl Strata {
+    /// Height with the rock layers worked out: hard ones stand as small walls,
+    /// soft ones lie back as ledges. The slope as a whole stays where it is.
+    pub fn carve(&self, height: f32, at: Vec2) -> f32 {
+        let thickness = self.thickness.max(1.0);
+        let dip = Vec2::from_angle(self.towards.to_radians()) * self.dip.to_radians().tan();
+        let bend = noise(at, thickness * 12.0, NoiseKind::Fbm) * thickness * 0.35;
+        let deep = (height + at.dot(dip) + bend) / thickness;
+        let layer = deep.floor();
+        // Every layer has a hardness of its own.
+        let ledge = 0.35 + 0.3 * (hash(layer as i32, 811) * 0.5 + 0.5);
+        let t = deep - layer;
+        // Flat over the ledge, steep over the wall.
+        let shaped = if t < ledge { t / ledge * 0.12 } else { 0.12 + (t - ledge) / (1.0 - ledge) * 0.88 };
+        height + (shaped - t) * thickness * self.relief
+    }
+}
+
 /// Tool settings. They outlive tile switches and reloads.
 #[derive(Clone)]
 pub struct ToolOptions {
@@ -23,6 +55,9 @@ pub struct ToolOptions {
     pub terrace_origin: f32,
     pub terrace_step: f32,
     pub terrace_mix: f32,
+    /// Rock layers of the Strata brush: thickness in metres, dip in degrees, the
+    /// direction of the dip, and how far hard layers stand out (0..1).
+    pub strata: Strata,
     pub noise_kind: NoiseKind,
     /// Size of the largest noise feature in metres.
     pub noise_size: f32,
@@ -60,6 +95,7 @@ impl Default for ToolOptions {
         Self {
             shift_smooth: false,
             flatten_height: None, smooth_reach: 1, smooth_limit: None, terrace_origin: 0.0, terrace_step: 4.0, terrace_mix: 0.9,
+            strata: Strata::default(),
             noise_kind: NoiseKind::Fbm, noise_size: 24.0, talus: 35.0,
             path: Vec::new(), path_width: 6.0, path_falloff: 8.0, path_offset: 0.0,
             path_reshape: true, path_paint: false, path_request: None,

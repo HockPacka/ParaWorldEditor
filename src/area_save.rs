@@ -7,6 +7,43 @@ use wildstar_formats::area::RawArea;
 use crate::clutter_paint::ClutterPaint;
 use crate::terrain_paint::TerrainPaint;
 
+type Written = Result<crate::streaming::Composed, String>;
+
+enum Work { Running(std::thread::JoinHandle<Written>), Done(Written) }
+
+/// The edited tile packed on a thread, so the autosave does not stop the picture.
+#[derive(Default)]
+pub struct Ahead(Option<(Key, Work)>);
+
+/// The state of the edits the bytes were made from.
+pub type Key = (Option<std::path::PathBuf>, [u64; 6]);
+
+impl Ahead {
+    pub fn key(edit: &crate::terrain_edit::TerrainEdit, paint: &TerrainPaint, clutter: &ClutterPaint) -> Key {
+        (edit.source.clone(), [edit.revision, edit.pushes, paint.revision, paint.pushes, clutter.revision, clutter.pushes])
+    }
+    pub fn start(&mut self, key: Key, work: impl FnOnce() -> Written + Send + 'static) {
+        self.0 = Some((key, Work::Running(std::thread::spawn(work))));
+    }
+    /// `None` when nothing was started for this state, else whether it is finished.
+    pub fn ready(&mut self, key: &Key) -> Option<bool> {
+        let (made, work) = self.0.take_if(|(made, _)| made == key)?;
+        let work = match work {
+            Work::Running(job) if job.is_finished() =>
+                Work::Done(job.join().unwrap_or_else(|_| Err("packing the tile failed".into()))),
+            other => other,
+        };
+        let done = matches!(work, Work::Done(_));
+        self.0 = Some((made, work));
+        Some(done)
+    }
+    /// The finished bytes for this state of the edits, once.
+    pub fn take(&mut self, key: &Key) -> Option<Written> {
+        if self.ready(key) != Some(true) { return None; }
+        match self.0.take() { Some((_, Work::Done(written))) => Some(written), _ => None }
+    }
+}
+
 /// The bytes of `area` with all edits applied and a summary of them.
 pub fn compose(area: &RawArea, heights: &[(usize, usize, f32)], paint: &mut TerrainPaint,
     clutter: &ClutterPaint) -> Result<(Vec<u8>, String), String> {

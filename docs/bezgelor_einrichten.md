@@ -1,81 +1,61 @@
 # Bezgelor mit dem ParaWorldEditor benutzen
 
-Stand 2026-12-21. Der Adapter ist `tools/bezgelor_sync.py` (siehe Plan 10f). Er ist gegen ein Scratch-Verzeichnis
-getestet, noch nicht gegen einen laufenden Bezgelor. Die Schritte 1-3 bereiten Bezgelor vor, Schritt 4 verbindet den Editor.
+Stand 2026-12-22. Der Editor kümmert sich um alles, was Karten, Tabellen und NPCs betrifft. Am Server, an seinem Code und an
+seinen Einstellungen wird nichts verändert; es kommen nur Datendateien dazu.
 
-> Schneller Weg: Der Editor macht Schritt 2 (Daten extrahieren) und das Eintragen der Ordner selbst. In den Einstellungen
-> unter "Setup" den eigenen WildStar-Ordner und den Bezgelor-Ordner wählen und "Prepare Bezgelor data" drücken.
-> Die folgenden Schritte sind der Weg von Hand.
+## Einmal einrichten
 
-## 1. Voraussetzungen (aus bezgelor/README.md)
+1. Bezgelor installieren wie in seiner README beschrieben (Erlang und Elixir über `mise install`, Datenbank über Docker,
+   `mix setup`). Docker Desktop muss laufen.
+2. Im Editor unter File > Settings den WildStar-Ordner und den Bezgelor-Ordner wählen und "Prepare Bezgelor data" drücken.
+   Das holt die Tabellen und das Gelände aller Originalkarten aus dem Client (einige Minuten, mehrere GB).
+3. Play drücken. Der Editor startet Datenbank und Bezgelor in einem eigenen Fenster und danach das Spiel.
+4. Account unter http://localhost:4000/register anlegen und mit dem Link unter http://localhost:4000/dev/mailbox bestätigen.
+   Mit E-Mail und Passwort im Spiel anmelden.
 
-- Dein WildStar-Client (Build 16042) mit dem Ordner `Patch` (`ClientData.index`, `ClientDataEN.index` und die `.archive`).
-- Erlang 28.5.0.7 und Elixir 1.19.6 (`mise install` im Ordner `bezgelor`).
-- PostgreSQL 16 (`docker-compose.yml` startet eines auf Port 5433, `scripts/setup.sh` nutzt Docker).
-- Python 3.8 oder neuer. Die Skripte in `bezgelor/scripts/*.sh` sind Shell-Skripte: unter Windows aus WSL oder Git Bash starten.
+Die Anmeldung des Spiels braucht die alte Verschlüsselung RC4. Erlang für Windows bringt das nötige OpenSSL-Modul nicht mit
+(Fehler "Cipher not supported in this libcrypto version"). Der Editor nimmt beim Start das aus Git für Windows; Git muss also
+installiert sein. Ein von Hand gestarteter Bezgelor hat dieses Modul nicht.
 
-## 2. Spieldaten einmal extrahieren
+Ein Bezgelor, der von Hand gestartet wurde, muss einmal beendet werden (`System.stop()` in seinem Fenster). Der Editor beendet
+nur Server, die er selbst gestartet hat.
 
-Aus dem Ordner `bezgelor`, mit dem ORIGINAL-Client (nicht dem WildStarDebug-Ordner des Editors):
+## Was der Editor beim Speichern und bei Play tut
 
-```powershell
-python -I tools/extract/extract_all.py --client-dir "<Client>/Patch" --out "$env:USERPROFILE/.local/share/bezgelor/data" --terrain --terrain-out "$env:USERPROFILE/.local/share/bezgelor/terrain"
-```
+| Was | Wohin | Werkzeug |
+| --- | --- | --- |
+| neue Karte | Zeile in `World.tbl` (Client) und `World.json` (Server) | `register_world.py`, `bezgelor_sync.py` |
+| Gelände und Zonen | `<Map>.bzt` und `<Map>.bzz` im Terrain-Ordner | `bezgelor_sync.py` |
+| NPCs | `creature_spawns.json` im Datenordner, eigene Änderungen in `paraworld_npcs.json` | Editor |
+| Client | `ClientData.archive` der Spielkopie | `ws_mods.py` |
+| Server | Play startet ihn oder startet ihn neu, wenn er den letzten Stand noch nicht gelesen hat | `bezgelor_server.py` |
 
-Das dauert ein paar Minuten und legt die JSON-Tabellen (Datenordner) und die Retail-Terraindateien `<Map>.bzt/.bzz`
-(Terrain-Ordner) an. Die Retail-Terraindateien bleiben danach unberührt, der Editor schreibt nur seine eigenen Karten.
-Der `--terrain`-Schritt braucht den Archiv-Extraktor von Bezgelor (siehe `tools/extract/README.md`); ohne ihn laufen die
-Tabellen trotzdem, nur Höhen und Zonen der Retail-Karten fehlen.
+Bei Originalkarten bleiben alle Kacheln des Clients erhalten, die geänderten werden darübergelegt.
+Server > Check zeigt, ob Client und Server zusammenpassen.
 
-## 3. Bezgelor starten
+## Ordner
 
-```bash
-cd bezgelor
-./scripts/setup.sh    # Datenbank, Abhängigkeiten, Migration
-./scripts/start.sh    # Auth 6600, Realm 23115, World 24000, Portal 4000
-```
-
-Account unter http://localhost:4000/register anlegen und mit dem Link unter http://localhost:4000/dev/mailbox bestätigen.
-Der Client verbindet sich mit `bezgelor/tools/Bezgelor Launcher.bat` (Pfad zum `Client64` darin eintragen).
-
-## 4. Editor auf Bezgelor stellen
-
-`paraworld_server.json` im Repository-Ordner (oder im Editor: Einstellungen, Serverordner wählen):
+Ohne Angabe nimmt der Editor `BEZGELOR_DATA_DIR`, dann `~/.local/share/bezgelor/data`, dann `bezgelor/data`, je nachdem, wo die
+Daten liegen. Er gibt dem Server beim Start die Ordner über `BEZGELOR_DATA_DIR` und `BEZGELOR_TERRAIN_DIR` mit.
+Feste Ordner stehen bei Bedarf in `paraworld_server.json`:
 
 ```json
-{
-  "kind": "bezgelor",
-  "folder": "<repository>",
-  "data": "C:/Users/<du>/.local/share/bezgelor/data",
-  "terrain": "C:/Users/<du>/.local/share/bezgelor/terrain"
-}
+{ "kind": "bezgelor", "folder": "D:/pfad/zu/bezgelor", "data": "D:/pfad/data", "terrain": "D:/pfad/terrain" }
 ```
 
-`data` und `terrain` sind optional (sonst `BEZGELOR_DATA_DIR`, `BEZGELOR_TERRAIN_DIR`, dann `~/.local/share/bezgelor/...`).
-Sie müssen dieselben Ordner sein, aus denen der laufende Bezgelor liest.
+## Von Hand
 
-## 5. Arbeitsablauf
+```powershell
+python tools/bezgelor_server.py ready
+python tools/bezgelor_server.py stop
+python tools/server_sync.py --client WildStarDebug
+python tools/check_sync.py
+```
 
-1. Karte im Editor ändern und speichern. Der Editor ruft `tools/server_sync.py` auf. Das schreibt die neue Welt in
-   `World.tbl`, packt die Client-Dateien und übergibt an Bezgelor: geänderte Tabellen als JSON und für jede geänderte
-   Karte `<Map>.bzt/.bzz` (mit Marker `<Map>.paraworld`).
-2. In der Statuszeile steht "restart the world server": Bezgelor liest seine Dateien beim Start. Weltserver neu starten.
-3. Im Spiel teleportieren (Weltnummer der Karte steht in `World.tbl`, ParaWorldTest = 3539).
+## Grenzen
 
-Von Hand ohne Editor: `python tools\server_sync.py --client WildStarDebug` (nach Bezgelor-Konfiguration). Mit `--no-pack`
-bleibt das Client-Archiv unberührt, wenn das Spiel läuft.
-
-## Neustart aus dem Editor
-
-Der Server-Menüpunkt "Restart world server" ruft `tools/restart_server.py`. Bei Bezgelor führt das `scripts/stop.sh` und
-`scripts/start-bg.sh` aus (ein Erlang-Prozess hält Auth, Realm und Welt, es startet also alles neu; ein sauberes Stoppen
-speichert die Spieler) und wartet, bis Port 24000 antwortet. Dafür muss `bash` im Pfad sein (Git Bash oder WSL). Anderer Weg:
-in `paraworld_server.json` einen Befehl eintragen, z. B. `"restart": "wsl -e bash -c 'cd /mnt/d/x/bezgelor && ./scripts/stop.sh && ./scripts/start-bg.sh'"`.
-Der Play-Knopf startet bei Bezgelor nur den Client (nach dem Sync) und warnt, wenn Port 24000 nicht antwortet.
-
-## Bekannte Grenzen
-
-- Nur Tabellen aus `SERVER_TABLES` (`tools/ws_mods.py`) und Terrain/Zonen werden übergeben. Spawns, Objekte und Quests
-  einer neuen Welt kennt Bezgelor erst, wenn sie in dessen eigenen Dateien stehen (nicht Teil dieses Adapters).
-- Eine Terraindatei, die schon existiert und nicht von uns stammt, wird nie überschrieben.
-- Server-Code von NexusForever und Bezgelor wird nicht verändert.
+- `scripts/stop.sh` von Bezgelor findet unter Windows den Server nicht und beendet nur die Datenbank. Der Editor benutzt es nicht.
+- Übergeben werden die Tabellen aus `SERVER_TABLES` (`tools/ws_mods.py`), Gelände, Zonen und NPCs. Quests und Objekte einer
+  neuen Welt noch nicht.
+- Teleport im Spiel (`!teleport coordinates X Y Z Welt`) geht in der Entwicklungsumgebung mit jedem Account
+  (`gm_commands_for_all` in Bezgelors `config/dev.exs`). Ein öffentlicher Server verlangt dafür eine Rolle.

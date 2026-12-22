@@ -51,7 +51,9 @@ pub fn decode_layers(index: &AssetIndex) -> Result<HashMap<u32, WorldLayer>, Str
         .or_else(|| index.find_name("WorldLayer.tbl").into_iter().next())
         .ok_or("WorldLayer.tbl missing in ClientData or ClientDataEN")?;
     let tbl = Table::read_file(&path.path)?;
-    world_layers(&tbl)
+    let mut layers = world_layers(&tbl)?;
+    layers.extend(crate::own_materials::layers().into_iter().map(|l| (l.id, l)));
+    Ok(layers)
 }
 
 use std::sync::Mutex;
@@ -64,6 +66,50 @@ pub struct TextureCache {
     pub splat_side: usize,
     /// Resampled layer data with mip chain by (layer id, side): (albedo sRGB, packed normal/height).
     pub splat_layers: HashMap<(u32, usize), Arc<(Vec<u8>, Vec<u8>)>>,
+}
+
+/// The colour and normal texture of one layer.
+fn load_layer(layer: &WorldLayer, index: &AssetIndex, cache: &Mutex<TextureCache>, errors: &mut Vec<String>)
+    -> (Option<RgbaImage>, Option<RgbaImage>) {
+    let id = layer.id;
+    let own = crate::own_materials::is_own(&layer.color_map);
+    let mut load = |path: &str, normal: bool| -> Option<RgbaImage> {
+        if path.is_empty() {
+            return None;
+        }
+        let kind = if normal { "normal " } else { "" };
+        let cached = cache.lock().ok().and_then(|c| {
+            (if normal { &c.normal } else { &c.diffuse }).get(path).cloned()
+        });
+        if cached.is_some() {
+            return cached;
+        }
+        if own {
+            let image = if normal { crate::own_materials::load_normal(&layer.color_map, LAYER_TEXTURE_SIZE) }
+                else { crate::own_materials::load_colour(&layer.color_map, LAYER_TEXTURE_SIZE) };
+            return image.map_err(|error| errors.push(format!("Material #{id} {kind}: {error}"))).ok();
+        }
+        let Some(asset) = index.resolve(path) else {
+            if !normal { errors.push(format!("WorldLayer #{id}: missing {path}")); }
+            return None;
+        };
+        let image = std::fs::read(&asset.path)
+            .map_err(|error| format!("cannot read {}: {error}", asset.path.display()))
+            .and_then(|data| decode_tex(&data, LAYER_TEXTURE_SIZE).map_err(|error| format!("{path}: {error}")));
+        match image {
+            Ok(image) => {
+                if let Ok(mut c) = cache.lock() {
+                    (if normal { &mut c.normal } else { &mut c.diffuse }).insert(path.to_owned(), image.clone());
+                }
+                Some(image)
+            }
+            Err(error) => {
+                errors.push(format!("WorldLayer #{id} {kind}{error}"));
+                None
+            }
+        }
+    };
+    (load(&layer.color_map, false), load(&layer.normal_map, true))
 }
 
 pub(crate) fn collect_textures(
@@ -79,80 +125,19 @@ pub(crate) fn collect_textures(
 ) {
     let mut diffuse_images = HashMap::new();
     let mut normal_images = HashMap::new();
-    let mut seen_diffuse = HashSet::new();
-    let mut seen_normal = HashSet::new();
     let mut errors = Vec::new();
     let mut used = HashSet::new();
-
-    for cell in area.cells.iter().flatten() {
-        if let Some(ids) = cell.layers() {
-            for id in ids {
-                if id == 0 {
-                    continue;
-                }
-                used.insert(id);
-                let Some(layer) = layers.get(&id) else {
-                    errors.push(format!("WorldLayer #{id}: missing database row"));
-                    continue;
-                };
-
-                // Diffuse texture
-                if !layer.color_map.is_empty() && seen_diffuse.insert(id) {
-                    let cached = cache.lock().ok().and_then(|c| c.diffuse.get(&layer.color_map).cloned());
-                    if let Some(image) = cached {
-                        diffuse_images.insert(id, image);
-                    } else if let Some(asset) = index.resolve(&layer.color_map) {
-                        match std::fs::read(&asset.path) {
-                            Ok(data) => match decode_tex(&data, LAYER_TEXTURE_SIZE) {
-                                Ok(image) => {
-                                    if let Ok(mut c) = cache.lock() {
-                                        c.diffuse.insert(layer.color_map.clone(), image.clone());
-                                    }
-                                    diffuse_images.insert(id, image);
-                                }
-                                Err(error) => errors.push(format!(
-                                    "WorldLayer #{id} {}: {error}",
-                                    layer.color_map
-                                )),
-                            },
-                            Err(error) => errors.push(format!(
-                                "WorldLayer #{id}: cannot read {}: {error}",
-                                asset.path.display()
-                            )),
-                        }
-                    } else {
-                        errors.push(format!("WorldLayer #{id}: missing {}", layer.color_map));
-                    }
-                }
-
-                // Normal texture
-                if !layer.normal_map.is_empty() && seen_normal.insert(id) {
-                    let cached = cache.lock().ok().and_then(|c| c.normal.get(&layer.normal_map).cloned());
-                    if let Some(image) = cached {
-                        normal_images.insert(id, image);
-                    } else if let Some(asset) = index.resolve(&layer.normal_map) {
-                        match std::fs::read(&asset.path) {
-                            Ok(data) => match decode_tex(&data, LAYER_TEXTURE_SIZE) {
-                                Ok(image) => {
-                                    if let Ok(mut c) = cache.lock() {
-                                        c.normal.insert(layer.normal_map.clone(), image.clone());
-                                    }
-                                    normal_images.insert(id, image);
-                                }
-                                Err(error) => errors.push(format!(
-                                    "WorldLayer #{id} normal {}: {error}",
-                                    layer.normal_map
-                                )),
-                            },
-                            Err(error) => errors.push(format!(
-                                "WorldLayer #{id}: cannot read normal {}: {error}",
-                                asset.path.display()
-                            )),
-                        }
-                    }
-                }
-            }
+    for id in area.cells.iter().flatten().filter_map(AreaCell::layers).flatten() {
+        if id == 0 || !used.insert(id) {
+            continue;
         }
+        let Some(layer) = layers.get(&id) else {
+            errors.push(format!("WorldLayer #{id}: missing database row"));
+            continue;
+        };
+        let (diffuse, normal) = load_layer(layer, index, cache, &mut errors);
+        diffuse_images.extend(diffuse.map(|image| (id, image)));
+        normal_images.extend(normal.map(|image| (id, image)));
     }
 
     (diffuse_images, normal_images, errors, used.len())
@@ -280,7 +265,8 @@ fn array_image(data: Vec<u8>, side: usize, layers: usize, format: TextureFormat,
         Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: layers.max(1) as u32 },
         TextureDimension::D2,
         format,
-        RenderAssetUsages::default(),
+        // The layers keep the texels; a second copy in memory helps nobody.
+        RenderAssetUsages::RENDER_WORLD,
     );
     image.data = Some(data);
     image.texture_descriptor.mip_level_count = levels;
@@ -303,6 +289,89 @@ fn array_image(data: Vec<u8>, side: usize, layers: usize, format: TextureFormat,
     image
 }
 
+/// Albedo and packed normal/height of a layer at `side`, each with its mip chain.
+fn layer_texels(diffuse: &RgbaImage, normal: Option<&RgbaImage>, side: usize) -> (Vec<u8>, Vec<u8>) {
+    let color = resample(diffuse, side);
+    let n = match normal {
+        Some(img) => {
+            let raw = resample(img, side);
+            let mut out = vec![0u8; side * side * 4];
+            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&splat_normal_texel([src[0], src[1], src[2], src[3]]));
+            }
+            out
+        }
+        None => [128u8, 128, 0, 0].repeat(side * side),
+    };
+    (with_mips(color, side), with_mips(n, side))
+}
+
+/// One layer ready for the texture arrays of a tile.
+#[derive(Clone)]
+pub struct LoadedLayer {
+    pub info: SplatLayer,
+    has_normal: bool,
+    data: Arc<(Vec<u8>, Vec<u8>)>,
+}
+
+impl LoadedLayer {
+    fn new(id: u32, layer: &WorldLayer, has_normal: bool, data: Arc<(Vec<u8>, Vec<u8>)>) -> Self {
+        let info = SplatLayer {
+            repeats_per_meter: layer.meters_per_tile.recip(),
+            projection: layer.projection,
+            height_blend: layer.height_blend.filter(|_| has_normal),
+            material: layer.material_type,
+            world_layer: id,
+        };
+        Self { info, has_normal, data }
+    }
+
+    pub fn from_parts(info: SplatLayer, has_normal: bool, data: (Vec<u8>, Vec<u8>)) -> Self {
+        Self { info, has_normal, data: Arc::new(data) }
+    }
+
+    /// Reads and resamples one layer from the game files or the map's own materials.
+    pub fn load(id: u32, side: usize, index: &AssetIndex, layers: &HashMap<u32, WorldLayer>) -> Result<Self, String> {
+        if id == 0 {
+            return Ok(Self::new(0, &greybox_layer(), false, Arc::new(layer_texels(&grey_image(), None, side))));
+        }
+        let layer = layers.get(&id).ok_or_else(|| format!("WorldLayer #{id}: missing database row"))?;
+        let mut errors = Vec::new();
+        let (diffuse, normal) = load_layer(layer, index, &Mutex::default(), &mut errors);
+        let diffuse = diffuse.ok_or_else(|| errors.join(" | "))?;
+        Ok(Self::new(id, layer, normal.is_some(), Arc::new(layer_texels(&diffuse, normal.as_ref(), side))))
+    }
+}
+
+/// The two texture arrays of a tile and what lies in them.
+pub struct LayerArrays {
+    pub albedo: Image,
+    pub normals: Image,
+    pub layers: Vec<LoadedLayer>,
+    pub has_normals: bool,
+}
+
+impl LayerArrays {
+    pub fn new(layers: Vec<LoadedLayer>, side: usize) -> Self {
+        let mut albedo = Vec::with_capacity(layers.iter().map(|l| l.data.0.len()).sum());
+        let mut normal = Vec::with_capacity(albedo.capacity());
+        for layer in &layers {
+            albedo.extend_from_slice(&layer.data.0);
+            normal.extend_from_slice(&layer.data.1);
+        }
+        Self {
+            albedo: array_image(albedo, side, layers.len(), TextureFormat::Rgba8UnormSrgb, true),
+            normals: array_image(normal, side, layers.len(), TextureFormat::Rgba8Unorm, false),
+            has_normals: layers.iter().any(|l| l.has_normal),
+            layers,
+        }
+    }
+}
+
+fn grey_image() -> RgbaImage {
+    RgbaImage { width: 8, height: 8, rgba: [150, 150, 150, 255].repeat(64) }
+}
+
 /// Texture arrays, per-cell layer indices, weight map and macro tint for the runtime splat shader.
 fn build_splat(
     area: &RawArea,
@@ -320,42 +389,19 @@ fn build_splat(
     }
     let slot_of: HashMap<u32, u8> = ids.iter().enumerate().map(|(i, &id)| (id, i as u8)).collect();
 
-    let mut albedo = Vec::new();
-    let mut normal = Vec::new();
-    let mut splat_layers = Vec::with_capacity(ids.len());
-    for &id in &ids {
+    let grey = greybox_layer();
+    let loaded: Vec<LoadedLayer> = ids.iter().map(|&id| {
         let cached = cache.lock().ok().and_then(|c| c.splat_layers.get(&(id, side)).cloned());
-        let blob = cached.unwrap_or_else(|| {
-            let color = resample(&diffuse[&id], side);
-            let n = match normals.get(&id) {
-                Some(img) => {
-                    let raw = resample(img, side);
-                    let mut out = vec![0u8; side * side * 4];
-                    for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                        dst.copy_from_slice(&splat_normal_texel([src[0], src[1], src[2], src[3]]));
-                    }
-                    out
-                }
-                None => [128u8, 128, 0, 0].repeat(side * side),
-            };
-            let blob = Arc::new((with_mips(color, side), with_mips(n, side)));
+        let data = cached.unwrap_or_else(|| {
+            let data = Arc::new(layer_texels(&diffuse[&id], normals.get(&id), side));
             if let Ok(mut c) = cache.lock() {
-                c.splat_layers.insert((id, side), blob.clone());
+                c.splat_layers.insert((id, side), data.clone());
             }
-            blob
+            data
         });
-        albedo.extend_from_slice(&blob.0);
-        normal.extend_from_slice(&blob.1);
-        let grey = greybox_layer();
-        let layer = layers.get(&id).unwrap_or(&grey);
-        splat_layers.push(SplatLayer {
-            repeats_per_meter: layer.meters_per_tile.recip(),
-            projection: layer.projection,
-            height_blend: layer.height_blend.filter(|_| normals.contains_key(&id)),
-            material: layer.material_type,
-            world_layer: id,
-        });
-    }
+        LoadedLayer::new(id, layers.get(&id).unwrap_or(&grey), normals.contains_key(&id), data)
+    }).collect();
+    let LayerArrays { albedo, normals: normal_array, layers: loaded, has_normals } = LayerArrays::new(loaded, side);
 
     const MAP: usize = SPLAT_MAP_SIDE;
     let mut weight_px = vec![0u8; MAP * MAP * 4];
@@ -379,7 +425,8 @@ fn build_splat(
                 }
                 // A constant bias marks paired cells while keeping alpha linear under filtering.
                 let sample = cell.land_weight_input(x, z).map_or_else(
-                    || std::array::from_fn(|i| f32::from(weight_px[p + i]) / 255.0),
+                    // Not masked by missing textures: the slot may get another one while painting.
+                    || w,
                     |[r, g, b, coverage]| [r, g, b, coverage + 2.0],
                 );
                 write_weight_sample(&mut render_px[p * 2..p * 2 + 8], sample);
@@ -402,10 +449,10 @@ fn build_splat(
             RenderAssetUsages::default(),
         )
     };
-    let has_normals = !normals.is_empty();
     Some(SplatData {
-        albedo: array_image(albedo, side, ids.len(), TextureFormat::Rgba8UnormSrgb, true),
-        normals: array_image(normal, side, ids.len(), TextureFormat::Rgba8Unorm, false),
+        albedo,
+        normals: normal_array,
+        layer_side: side,
         weights: {
             let mut image = flat(render_px, MAP, TextureFormat::Rgba16Float);
             image.sampler = ImageSampler::linear();
@@ -418,7 +465,7 @@ fn build_splat(
             image.sampler = ImageSampler::nearest();
             image
         },
-        layers: splat_layers,
+        layers: loaded,
         has_normals,
         layer_count: ids.len(),
     })
@@ -472,7 +519,7 @@ pub fn bake_with_cache(
     let has_empty_slot = area.cells.iter().flatten()
         .any(|cell| cell.layers().is_some_and(|ids| ids.contains(&0)));
     if has_empty_slot && (layer_count == 0 || !diffuse_images.is_empty()) {
-        diffuse_images.insert(0, RgbaImage { width: 8, height: 8, rgba: [150, 150, 150, 255].repeat(64) });
+        diffuse_images.insert(0, grey_image());
     }
 
     if diffuse_images.is_empty() {

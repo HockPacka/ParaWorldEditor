@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::render::render_resource::{AsBindGroup, ShaderType, Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
 use bevy::shader::ShaderRef;
+use crate::terrain_material::{LayerArrays, LoadedLayer};
 use wildstar_formats::tbl::{TerrainHeightBlend, TerrainProjection};
 
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, SplatExt>;
@@ -84,7 +85,7 @@ pub fn sync_material_ramps(
     mut materials: ResMut<Assets<TerrainMaterial>>,
 ) {
     if !ramps.tried {
-        let Some(index) = client.index.as_ref() else { return };
+        let Some(index) = client.index.as_deref() else { return };
         ramps.tried = true;
         ramps.handle = load_material_ramps(index).map(|image| images.add(image));
     }
@@ -128,10 +129,11 @@ pub struct SplatParams {
     /// Negative Z means that the layer's height data is unavailable.
     pub layers: [Vec4; MAX_LAYERS],
     /// x: debug (0=lit, 1=albedo, 2=RGBA weights, 3=selected weight,
-    /// 4=macro color, 5=BC2 alpha, 6=normals).
+    /// 4=macro color, 5=BC2 alpha, 6=normals, 7=clay).
     /// y: weight layer slot, z: use tangent-space normal maps.
     pub debug_options: UVec4,
-    /// x: user-facing texture tiling multiplier, y: normal intensity.
+    /// x: user-facing texture tiling multiplier, y: normal intensity,
+    /// zw: turn and height of the clay light in radians.
     pub surface_options: Vec4,
     /// Sky LightingSH irradiance coefficients (rgb per basis function).
     pub sh: [Vec4; 9],
@@ -170,6 +172,21 @@ pub struct SplatExt {
     pub ramps: Option<Handle<Image>>,
     /// `(WorldLayer ID, repeats per metre from the table)` of each texture array layer.
     pub layer_bases: Vec<(u32, f32)>,
+    /// Texels of the arrays, to add a layer without loading the others again.
+    #[reflect(ignore)]
+    pub layer_data: LayerData,
+}
+
+/// The layers in a tile's texture arrays, and the arrays' edge length.
+#[derive(Clone, Default)]
+pub struct LayerData {
+    pub layers: Vec<LoadedLayer>,
+    pub side: usize,
+}
+impl std::fmt::Debug for LayerData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} layers of {} px", self.layers.len(), self.side)
+    }
 }
 
 impl SplatExt {
@@ -215,7 +232,8 @@ pub struct SplatData {
     pub authoring_weights: Vec<u8>,
     pub tint: Image,
     pub cell_layers: Image,
-    pub layers: Vec<SplatLayer>,
+    pub layers: Vec<LoadedLayer>,
+    pub layer_side: usize,
     pub has_normals: bool,
     pub layer_count: usize,
 }
@@ -229,6 +247,19 @@ fn paint_weight_image(pixels: Option<Vec<u8>>) -> Image {
 }
 
 impl SplatExt {
+    /// Put other texture arrays in place. `cell_layers` has to follow.
+    pub fn set_layers(&mut self, images: &mut Assets<Image>, arrays: LayerArrays, side: usize) {
+        self.params.has_normals = arrays.has_normals as u32;
+        self.layer_bases = arrays.layers.iter().map(|l| (l.info.world_layer, l.info.repeats_per_meter)).collect();
+        for (out, layer) in self.params.layers.iter_mut().zip(arrays.layers.iter().map(|l| &l.info)) {
+            let (scale, offset) = layer.height_blend.map_or((-1.0, 0.0), |height| (height.scale, height.offset));
+            // y packs projection (bits 0-1) and the MaterialData row (x4).
+            *out = Vec4::new(layer.repeats_per_meter, (layer.projection as u32 + 4 * if TERRAIN_MATERIAL_TYPE_IS_ROW { layer.material.min(68) } else { 0 }) as f32, scale, offset);
+        }
+        self.albedo = Some(images.add(arrays.albedo));
+        self.normals = Some(images.add(arrays.normals));
+        self.layer_data = LayerData { layers: arrays.layers, side };
+    }
     pub fn set_paint_weights(&mut self, images: &mut Assets<Image>, pixels: Option<Vec<u8>>) {
         let next = paint_weight_image(pixels);
         if let Some(mut image) = self.paint_weights.as_ref().and_then(|handle| images.get_mut(handle)) {
@@ -291,29 +322,23 @@ pub fn fallback_extension(images: &mut Assets<Image>) -> SplatExt {
         paint_weights: Some(dummy_2d),
         ramps: None,
         layer_bases: Vec::new(),
+        layer_data: LayerData::default(),
     }
 }
 
 impl SplatData {
     pub fn into_extension(self, images: &mut Assets<Image>, enabled: bool) -> SplatExt {
-        let mut params = SplatParams { enabled: enabled as u32, has_normals: self.has_normals as u32, ..default() };
-        let layer_bases = self.layers.iter().map(|l| (l.world_layer, l.repeats_per_meter)).collect();
-        for (out, layer) in params.layers.iter_mut().zip(self.layers) {
-            let (scale, offset) = layer.height_blend.map_or((-1.0, 0.0), |height| (height.scale, height.offset));
-            // y packs projection (bits 0-1) and the MaterialData row (x4).
-            *out = Vec4::new(layer.repeats_per_meter, (layer.projection as u32 + 4 * if TERRAIN_MATERIAL_TYPE_IS_ROW { layer.material.min(68) } else { 0 }) as f32, scale, offset);
-        }
-        SplatExt {
-            layer_bases,
-            params,
-            albedo: Some(images.add(self.albedo)),
-            normals: Some(images.add(self.normals)),
+        let mut ext = SplatExt {
+            params: SplatParams { enabled: enabled as u32, ..default() },
             weights: Some(images.add(self.weights)),
             tint: Some(images.add(self.tint)),
             cell_layers: Some(images.add(self.cell_layers)),
             paint_weights: Some(images.add(paint_weight_image(None))),
-            ramps: None,
-        }
+            ..default()
+        };
+        ext.set_layers(images, LayerArrays { albedo: self.albedo, normals: self.normals,
+            layers: self.layers, has_normals: self.has_normals }, self.layer_side);
+        ext
     }
 }
 
@@ -331,12 +356,17 @@ pub struct TintSettings {
     pub show_normals: bool,
     pub normal_strength: f32,
     pub tiling_scale: f32,
+    /// Light of the clay view in degrees: turn, height above the horizon.
+    pub clay_light: [f32; 2],
 }
+
+/// `debug_mode` of the clay view.
+pub const CLAY: u32 = 7;
 impl Default for TintSettings {
     fn default() -> Self {
         Self { strength: 1.0, gamma_space: true, color_source: 0,
             debug_mode: 0, debug_slot: 0, show_normals: true,
-            normal_strength: 1.0, tiling_scale: 1.0 }
+            normal_strength: 1.0, tiling_scale: 1.0, clay_light: [225.0, 30.0] }
     }
 }
 
@@ -344,11 +374,12 @@ impl TintSettings {
     pub fn configure_params(&self,params:&mut SplatParams) {
         params.tint_strength=self.strength;
         params.tint_gamma=self.gamma_space as u32;
-        params.debug_options=UVec4::new(self.debug_mode.min(6),
+        params.debug_options=UVec4::new(self.debug_mode.min(CLAY),
             self.debug_slot.min(3),self.show_normals as u32,0);
         params.surface_options=Vec4::new(
             self.tiling_scale.clamp(0.25,8.0),
-            self.normal_strength.clamp(0.0,2.0),0.0,0.0,
+            self.normal_strength.clamp(0.0,2.0),
+            self.clay_light[0].to_radians(),self.clay_light[1].to_radians(),
         );
     }
     pub fn apply(&self, materials: &mut Assets<TerrainMaterial>) {
