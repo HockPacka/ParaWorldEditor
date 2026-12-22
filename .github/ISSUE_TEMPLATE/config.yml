@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security problem
-    url: https://github.com/HockPacka/ParaWorldEdior/security/advisories/new
+    url: https://github.com/HockPacka/ParaWorldEditor/security/advisories/new
     about: Please report security problems privately, not in a public issue.

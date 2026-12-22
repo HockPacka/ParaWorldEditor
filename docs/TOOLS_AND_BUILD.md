@@ -16,8 +16,8 @@ People and AI assistants alike should start here. Windows is the supported platf
 ## 2. Rust: build and run, step by step
 
 ```text
-git clone https://github.com/HockPacka/ParaWorldEdior.git
-cd ParaWorldEdior
+git clone https://github.com/HockPacka/ParaWorldEditor.git
+cd ParaWorldEditor
 cargo build                      # first build takes several minutes (Bevy is big); later builds are incremental
 cargo run                        # starts the editor with an empty view
 cargo run -- --area <file.area>  # starts it with one tile loaded

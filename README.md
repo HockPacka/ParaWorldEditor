@@ -133,8 +133,8 @@ The editor opens and edits tiles without a server. Server and client are only ne
 ## Quick start
 
 ```powershell
-git clone https://github.com/HockPacka/ParaWorldEdior.git
-cd ParaWorldEdior
+git clone https://github.com/HockPacka/ParaWorldEditor.git
+cd ParaWorldEditor
 cargo run --release
 ```
 
@@ -336,7 +336,7 @@ What this means for you:
 ## Contributing, including with an AI assistant
 
 Contributions are welcome. Fork, make your change on a branch, run `cargo test`, and open a pull request; details in
-[CONTRIBUTING.md](CONTRIBUTING.md). Found a bug or have an idea? Open an [issue](https://github.com/HockPacka/ParaWorldEdior/issues).
+[CONTRIBUTING.md](CONTRIBUTING.md). Found a bug or have an idea? Open an [issue](https://github.com/HockPacka/ParaWorldEditor/issues).
 For security problems see [SECURITY.md](SECURITY.md).
 
 If you improve the editor with an AI assistant, point it at [AGENTS.md](AGENTS.md) first. It holds the hard rules (no game data and no

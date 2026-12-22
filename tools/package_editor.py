@@ -34,7 +34,7 @@ Bezgelor additionally needs its game data (one button, a few minutes) and Erlang
 
 This is version 0.0.1 (Alpha). Not affiliated with NCSOFT or Carbine; no game data is included.
 ParaWorld Editor is free software under the GNU Affero General Public License v3 or later (LICENSE).
-Source code, documentation and bug reports: https://github.com/HockPacka/ParaWorldEdior
+Source code, documentation and bug reports: https://github.com/HockPacka/ParaWorldEditor
 """
 
 
