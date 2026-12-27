@@ -180,7 +180,9 @@ pub fn add_to_tiles(streaming: &WorldStreaming, tiles: &mut Vec<Tile>, errors: &
         }
         let base = at.map_or_else(|| tile.raw_area.original.clone(), |n| tiles[n].1.clone());
         let count = records.len();
-        match RawArea::from_bytes(base).and_then(|area| area.with_props(&records, cell_origin(coords))) {
+        let scenes = if crate::parat::linked(&tile.path).is_some() { Ok(()) }
+            else { crate::godot_project::refuse(records.iter().map(|r| r.prop.model_path.as_deref())) };
+        match scenes.and_then(|()| RawArea::from_bytes(base)).and_then(|area| area.with_props(&records, cell_origin(coords))) {
             Ok(bytes) => {
                 let note = format!("{count} props");
                 match at {

@@ -1,6 +1,6 @@
 [package]
 name = "ParaWorldEditor"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "ParaWorld Editor: world editor built with Bevy"
 license = "AGPL-3.0-or-later"
@@ -9,9 +9,15 @@ license = "AGPL-3.0-or-later"
 bevy = "0.20.1"
 bevy_egui = "0.43.1"
 half = "2.7.1"
+# The version Bevy already uses.
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength"] }
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp", "tga", "dds", "hdr", "ico", "pnm", "ff"] }
 wildstar_formats = { path = "crates/wildstar_formats" }
 rfd = "0.17.2"
+# Chunk files are packed.
+flate2 = "1.1"
+# Scripts of the AI client that build ground (mcp_tools/script.rs).
+rhai = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 # The world database of a NexusForever server, without any installed database program.

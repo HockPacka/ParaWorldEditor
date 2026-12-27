@@ -14,6 +14,7 @@ mod points;
 mod combine;
 mod tools;
 mod chunk_file;
+mod parts;
 mod collections;
 mod palettes;
 mod pen;
@@ -44,11 +45,14 @@ mod material_ui;
 mod own_materials;
 mod adjust;
 mod erosion;
+mod figures;
 mod ground_preview;
 mod ridge;
 mod river_course;
 mod patch;
 mod parat;
+mod own_map;
+mod plants_ui;
 mod play;
 mod setup;
 mod npc;
@@ -74,15 +78,20 @@ mod clutter_rebuild;
 mod clutter_wind;
 mod clutter_paint;
 mod terrain_material;
+mod texture_size;
 mod layer_loader;
 mod water;
 mod prop_anim;
 mod prop_edit;
 mod prop_sets;
+mod prop_snap;
+mod glb;
+mod godot_project;
 mod debug_client;
 mod thumbnails;
 mod prop_tint;
 mod shot;
+mod slice_view;
 mod sky;
 mod sky_dome;
 mod sky_cloud;
@@ -100,6 +109,16 @@ mod zone_content;
 mod file_menu;
 mod ui_shell;
 mod minimap;
+mod originals;
+mod strew;
+mod style;
+mod kit_line;
+mod kit_links;
+mod kit_palette;
+mod own_kits;
+mod landform;
+mod room;
+mod landform_ui;
 use bevy::prelude::*;
 use bevy::pbr::ExtendedMaterial;
 use bevy::light::CascadeShadowConfigBuilder;
@@ -144,6 +163,8 @@ struct ParaWorldState {
     prop_tool: Option<prop_edit::Mode>,
     sculpt_tool: &'static str,
     paint_tool: &'static str,
+    /// Step the texture size brush lays down.
+    texture_size: texture_size::Brush,
     brush_size: f32, power: f32, hardness: f32, falloff: f32,
     mode: usize,
     circle: usize,
@@ -161,7 +182,9 @@ struct ParaWorldState {
     path_drag: Option<usize>,
     follow_rules: bool,
     area: area_tool::AreaTool,
+    originals: originals::Originals,
     points: points::PointTool,
+    landform: landform_ui::LandformTool,
     zone_layers: zone_layers::Panel,
     /// Where a stamp would land, for the preview: centre and radius.
     stamp_preview: Option<(Vec2, f32)>,
@@ -208,6 +231,11 @@ struct ParaWorldState {
     parat_new_map: bool,
     parat_add_material: bool,
     materials_window: material_ui::MaterialWindow,
+    plants_window: plants_ui::PlantsWindow,
+    /// A `.ParaT` map folder that is about to be opened.
+    own_map: Option<wildstar_formats::zone::MapDiscovery>,
+    /// Place of a new tile in the open `.ParaT` map.
+    add_tile: Option<ZoneTileCoords>,
     new_area_dialog: bool,
     new_area_options: new_area::Options,
     pending_model_load: Option<String>,
@@ -307,14 +335,16 @@ impl Default for ParaWorldState {
             view: Default::default(),
             prop_tool: None,
             sculpt_tool: "Height Brush",
-            paint_tool: "Texture Brush",
+            paint_tool: "Texture Brush", texture_size: texture_size::Brush::default(),
             brush_size: 0.75, power: 1.0, hardness: 0.58, falloff: 0.58,
             circle: 0, restricted: false, custom_tip: false,
             splat: terrain_tools::SplatRules { layers: [0; 4], low_top: -965.0, high_bottom: -945.0, blend: 4.0, cliff_slope: 35.0 },
             auto_splat_requested: false, splat_heights_requested: false, dabs: Vec::new(),
             stroke: Default::default(), path_drag: None, follow_rules: false, stamp_preview: None, tool_memory: Default::default(),
             area: area_tool::AreaTool::new(),
+            originals: Default::default(),
             points: points::PointTool::default(),
+            landform: Default::default(),
             zone_layers: Default::default(),
             stamp_drag_start: None, stamp_drag_base: 0.0, stamp_ground: 0.0, stamp_live: None,
             clutter_preview_enabled: true,
@@ -353,6 +383,9 @@ impl Default for ParaWorldState {
             parat_new_map: false,
             parat_add_material: false,
             materials_window: Default::default(),
+            plants_window: Default::default(),
+            own_map: None,
+            add_tile: None,
             new_area_dialog: false,
             new_area_options: new_area::Options::default(),
             pending_model_load: None,
@@ -594,12 +627,20 @@ fn setup_scene(mut commands: Commands, mut state: ResMut<ParaWorldState>,
 /// Write the edited tiles of a zone into the game folder.
 fn save_zone_tiles(tiles:Vec<(std::path::PathBuf,Vec<u8>,String)>,mut errors:Vec<String>)->Result<String,String>{
     let mut saved=Vec::new();
+    let mut parats=Vec::new();
     for (source,bytes,summary) in tiles {
         let target=debug_client::mods_folder(&source).zip(source.file_name())
             .map(|(folder,name)|folder.join(name));
         let written=match target {
-            Some(target)=>area_save::write(&target,&bytes,debug_client::is_mod(&target))
-                .map(|()|target),
+            Some(target)=>{
+                let own=parat::linked(&source);
+                let written=area_save::write(&target,&bytes,debug_client::is_mod(&target) || own.is_some());
+                if let (Ok(()),Some(parat))=(&written,own) {
+                    parats.push((target,parat,summary));
+                    continue;
+                }
+                written.map(|()|target)
+            }
             None=>Err(format!("{}: no game folder for it (Game Folder button)",source.display())),
         };
         match written {
@@ -607,11 +648,21 @@ fn save_zone_tiles(tiles:Vec<(std::path::PathBuf,Vec<u8>,String)>,mut errors:Vec
             Err(error)=>errors.push(error),
         }
     }
+    let own=!parats.is_empty();
+    let pairs:Vec<_>=parats.iter().map(|(area,parat,_)|(area.clone(),parat.clone())).collect();
+    for ((_,parat,summary),result) in parats.iter().zip(parat::save_all(&pairs)) {
+        match result {
+            Ok(())=>saved.push(format!("{}\n    {summary}",parat.display())),
+            Err(error)=>errors.push(format!("{}: {error}",parat.display())),
+        }
+    }
     if saved.is_empty() && errors.is_empty() {
         return Err("No tile is selected yet. Move the mouse over the terrain first.".into());
     }
     let mut text=format!("Saved {} tile(s):\n{}",saved.len(),saved.join("\n"));
-    if !saved.is_empty() {
+    if own && !saved.is_empty() {
+        text.push_str("\n\nIn Godot: Project > Tools > Build .ParaT map folder.");
+    } else if !saved.is_empty() {
         text.push_str("\n\nThe game loads them after a restart through PlayWildStar.bat.");
     }
     if errors.is_empty() {Ok(text)} else {Err(format!("{}\n\n{text}",errors.join("\n")))}
@@ -656,6 +707,10 @@ fn load_raw_area(
         if let Err(error)=own_materials::set(own_materials::map_folder(&parat).as_deref()) {
             state.status=format!("Map materials not loaded: {error}");
         }
+    } else if own_materials::folder().is_some() {
+        // They have no meaning in a map of the client.
+        let _=own_materials::set(None);
+        paint.reload_library();
     }
     sky_mgr.current_sky_id = None;
     let path_buf = Path::new(&path);
@@ -667,7 +722,19 @@ fn load_raw_area(
     });
 
     let mut is_streaming = false;
-    if !state.area_standalone { if let Some((parent, map_name)) = is_map_folder {
+    if let Some(map) = state.own_map.take().filter(|_| !state.area_standalone) {
+        match streaming.open_own(map, &client, &mut orbit, &mut commands) {
+            Ok(()) => {
+                if let Some(coords) = tile_coords {
+                    let center = coords.world_center();
+                    orbit.eye = Vec3::new(center[0], 120.0, center[2] + 40.0);
+                    orbit.focus = Vec3::new(center[0], 0.0, center[2]);
+                }
+                is_streaming = true;
+            }
+            Err(error) => state.status = error,
+        }
+    } else if !state.area_standalone { if let Some((parent, map_name)) = is_map_folder {
         if client.client_data_dir().is_some() {
             if debug_client::is_mod(path_buf)
                 || client.client_data_dir().is_some_and(|dir| parent.starts_with(dir.join("Map"))) {
@@ -904,13 +971,17 @@ fn load_model_preview(
         state.dock_tab = 3;
         return;
     }
-    let Some(index) = client.index.as_deref() else {
+    let scene = godot_project::is_scene(&requested);
+    let none = wildstar_formats::assets::AssetIndex::default();
+    let Some(index) = client.index.as_deref().or(scene.then_some(&none)) else {
         state.status = "Choose and index the WildStar ClientData root before opening models.".into();
         return;
     };
     let path = Path::new(&requested);
     // Convert the Windows file picker path back to the game's relative virtual path.
-    let virtual_path = if index.resolve(&requested).is_some() {
+    let virtual_path = if scene {
+        requested.clone()
+    } else if index.resolve(&requested).is_some() {
         wildstar_formats::assets::virtual_key(&requested)
     } else {
         let relative = index.roots.as_ref().and_then(|r| {
@@ -924,7 +995,7 @@ fn load_model_preview(
         };
         wildstar_formats::assets::virtual_key(&relative.to_string_lossy())
     };
-    if index.resolve(&virtual_path).is_none() {
+    if !scene && index.resolve(&virtual_path).is_none() {
         state.status = format!("Model not found in the ClientData asset index: {virtual_path}");
         return;
     }
@@ -1194,11 +1265,16 @@ fn main() {
         splat_demo::run(out.to_string_lossy().into_owned());
         return;
     }
+    if let Some(order)=std::env::var_os("PARAWORLD_PARTS"){
+        match parts::make(&order.to_string_lossy()) { Ok(told)=>println!("{told}"), Err(error)=>{eprintln!("{error}");std::process::exit(1);} }
+        return;
+    }
     std::panic::set_hook(Box::new(|panic_info| {
         let msg = format!("ParaWorld Crash Panic:\n{panic_info}\n");
         eprintln!("{msg}");
         let _ = std::fs::write("paraworld_crash.log", msg);
     }));
+    chunk_file::warm();
     App::new()
         .insert_resource(ParaWorldState::default())
         .insert_resource(LoadedArea::default())
@@ -1213,7 +1289,7 @@ fn main() {
         .insert_resource(prop_viewer::PropViewer::default())
         .init_resource::<prop_edit::PropEdit>()
         .init_resource::<npc::NpcLayer>()
-        .init_resource::<thumbnails::Thumbnails>()
+        .add_plugins(thumbnails::ThumbnailPlugin)
         .insert_resource(streaming::WorldStreaming::default())
         .init_resource::<sky::SkyManager>()
         .init_resource::<sky::SkyEnvironment>()
@@ -1268,16 +1344,16 @@ fn main() {
         .add_systems(Update, npc::update_npcs)
         .add_systems(Update, perf::measure)
         .add_systems(Update, prop_anim::animate_props)
-        .add_systems(Update, thumbnails::render_thumbnails)
         .add_systems(PostUpdate, prop_tint::apply_prop_tints)
         .add_systems(EguiPrimaryContextPass, (editor_ui,brush_decal::update).chain())
         .init_resource::<layer_loader::LayerLoader>()
-        .add_systems(Update, layer_loader::run.after(refresh_painted_splat).after(cross_tile::show_neighbours))
+        .add_systems(Update, (layer_loader::follow_materials, layer_loader::run).chain()
+            .after(refresh_painted_splat).after(cross_tile::show_neighbours))
         .add_systems(Update, cross_tile::show_neighbours)
         .add_systems(Update, cross_tile::show_joins.after(refresh_edited_terrain).after(cross_tile::show_neighbours))
         .add_systems(Update, window_icon::set_window_icon)
         .add_systems(Update, shaping_ui::stamp_preview)
-        .add_systems(Update, (area_tool::show, terrain_extras::preview_ridge, points::show, ground_preview::draw).chain()
+        .add_systems(Update, (area_tool::show, slice_view::draw, slice_view::objects, terrain_extras::preview_ridge, points::show, ground_preview::draw).chain()
             .after(refresh_edited_terrain).after(cross_tile::show_neighbours).after(refresh_terrain_view))
         .init_resource::<view_aids::Overlays>()
         .add_plugins(view_filters::ViewFiltersPlugin)
@@ -1286,6 +1362,8 @@ fn main() {
         .run();
     // An NPC placed just before closing still has to reach the server's file.
     bezgelor_npcs::finish();
+    // Godot must not go on alone.
+    godot_project::stop();
 }
 /// The World.tbl id of the map folder `map`, as the server finds it (lowest id wins).
 fn world_id_of(map:&str,client:&client_data::ClientFiles)->Option<u32>{
@@ -1430,6 +1508,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
         &prop_scene);
     let zone_changed=zone_layers::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut());
     let points_moved=points::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut());
+    landform_ui::run(&mut state, edit.as_ref(), streaming.as_ref(), loaded.as_ref(), &prop_scene);
+    let landform=state.landform.filed.take();
     let grouped=area_tool::run(&mut state, edit.as_mut(), paint.as_mut(), streaming.as_mut(), loaded.as_mut(),
         &mut prop_scene);
     let view=orbit.rect.map(|r|r.map(|v|(v*orbit.ui_pixels_per_point).max(0.) as u32));
@@ -1437,7 +1517,7 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
     state.change=history.serial;
     let by_ai=mcp_tools::run(mcp_tools::World {state:&mut state,edit:&mut edit,paint:&mut paint,clutter:&mut clutter_paint,
         streaming:&mut streaming,loaded:&mut loaded,orbit:&mut orbit,npcs:&mut npcs,props:&mut prop_scene,
-        client:&client,commands:&mut commands,view},busy);
+        client:&client,thumbs:&mut thumbs,commands:&mut commands,view},busy);
     // Keyboard undo/redo when no text editor is focused.
     if !ctx.egui_wants_keyboard_input() {
         let (undo,redo)=ctx.input(|i|(
@@ -1456,14 +1536,16 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
     }
     let zone=streaming.active_map.is_some();
     let (cross_height,cross_paint)=streaming.history_counts();
+    state.zone_sky.end_step();
     let counts=[
         if zone {cross_height} else {edit.pushes},
         if zone {cross_paint} else {paint.pushes},
         clutter_paint.pushes, prop_scene.edit.pushes, state.data.pushes, state.zone_content.places.pushes,
+        state.water_tool.pushes, state.zone_sky.pushes,
     ];
     {
         let tool=state.sculpt_tool;
-        if let Some(label)=grouped.or(points_moved).or(zone_changed).or(by_ai) {
+        if let Some(label)=grouped.or(landform).or(points_moved).or(zone_changed).or(by_ai) {
             history.observe_group(counts,label);
         }
         history.observe(counts,&|kind| match kind {
@@ -1473,6 +1555,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             history::Kind::Objects => "Objects".into(),
             history::Kind::Masks => "Holes / masks".into(),
             history::Kind::Places => "Places".into(),
+            history::Kind::Water => "Water".into(),
+            history::Kind::Sky => "Sky / zone of cells".into(),
         });
     }
     adjust::run(&mut state, &history, counts[0], ctx.input(|i|i.pointer.any_down()),
@@ -1502,6 +1586,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 }
                 Kind::Masks => done(state.data.step(forward)),
                 Kind::Places => done(state.zone_content.step(forward)),
+                Kind::Water => water_tool::step(forward,&mut state,&edit,&mut streaming,&mut loaded),
+                Kind::Sky => zone_sky::step(forward,&mut state,&edit,&mut streaming,&mut loaded),
             }
         });
     }
@@ -1543,7 +1629,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             "Auto texture needs an open tile and a Middle texture".into()
         };
     }
-    edit.options.follow_rules = state.follow_rules.then_some(state.splat);
+    // The landform brush lays its own textures.
+    edit.options.follow_rules = (state.follow_rules && !state.landform.drawing()).then_some(state.splat);
     if let Some(note) = edit.layer_note.take() {
         state.status = note;
     }
@@ -1642,10 +1729,12 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             match parat::new_map(&folder) {
                 Ok(area)=>{
                     paint.reload_library();
-                    state.area_standalone=true;
                     state.terrain_view=0;
-                    state.area_path=area.to_string_lossy().into_owned();
-                    state.pending_load=Some(state.area_path.clone());
+                    if file_menu::open_own(&mut state,&mut paint,&client,&folder).is_err() || state.pending_load.is_none() {
+                        state.area_standalone=true;
+                        state.area_path=area.to_string_lossy().into_owned();
+                        state.pending_load=Some(state.area_path.clone());
+                    }
                     state.status="New map. Add its textures with File > Own maps > Add texture...".into();
                 }
                 Err(error)=>state.save_report=Some((false,format!("No map created.\n\n{error}"))),
@@ -1670,6 +1759,10 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
             }
         }
     }
+    if let Some(coords)=state.add_tile.take() {
+        state.status=own_map::add_tile(&mut streaming,&edit,coords).unwrap_or_else(|error|format!("No tile added: {error}"));
+    }
+    if let Some(note)=state.plants_window.show(ctx) { state.status=note; }
     if state.materials_window.show(ctx) {
         paint.reload_library();
         paint.rebuild_pending=true;
@@ -1720,8 +1813,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 if let Err(error)=edit.save_layers(&|source|debug_client::mods_folder(source)
                     .zip(source.file_name()).map(|(folder,name)|folder.join(name))) {
                     text.push_str(&format!("\nNote: layers not saved: {error}"));
-                } else if let Some(folder)=streaming.active_map.as_ref().and_then(|m|m.tiles.values().next())
-                    .and_then(|tile|debug_client::mods_folder(tile))
+                } else if let Some(folder)=streaming.own_map().map(|m|m.dir_path.clone()).or_else(||
+                    streaming.active_map.as_ref().and_then(|m|m.tiles.values().next()).and_then(|tile|debug_client::mods_folder(tile)))
                     && let Err(error)=streaming.zone.save(&folder) {
                     text.push_str(&format!("\nNote: zone layers not saved: {error}"));
                 }
@@ -1755,7 +1848,10 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 };
                 chosen.map(|chosen|{
                     let heights=edit.changes();
-                    area_save::compose(area,&heights,paint.as_mut(),&clutter_paint)
+                    let scenes=if link.is_some() {Ok(())} else {
+                        godot_project::refuse(loaded.props.iter().filter(|p|!prop_scene.edit.is_removed(p.index)).map(|p|p.model_path.as_deref()))
+                    };
+                    scenes.and_then(|()|area_save::compose(area,&heights,paint.as_mut(),&clutter_paint))
                         .and_then(|(bytes,mut summary)|{
                             let (bytes,with_props)=zone_props::compose_single(area,bytes,&loaded.props,
                                 prop_scene.edit.removed(),&source,&|i|prop_scene.footprint(i))?;
@@ -1798,7 +1894,8 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
                 file_menu::note_saved(&mut state);
             }
             state.status=text.replace('\n'," ");
-            if saved && !play {
+            let own=streaming.own_map().is_some() || edit.source.as_deref().is_some_and(|s|parat::linked(s).is_some());
+            if saved && !play && !own {
                 play::sync_in_background();
                 state.status.push_str(" | handing over to client and server...");
             }
@@ -1929,6 +2026,49 @@ fn editor_ui(mut contexts: EguiContexts, mut state: ResMut<ParaWorldState>,
         }
     }
     zone_browser_dialog(ctx, &mut state, streaming.as_mut(), &client);
+    if std::mem::take(&mut state.area.show_originals) {
+        state.originals.open = true;
+        if streaming.available_maps.is_empty() { streaming.refresh_available_maps(&client); }
+    }
+    match state.originals.window(ctx, &streaming.available_maps, &client) {
+        Some(originals::Taken::Piece(piece)) => {
+            state.area.hold(*piece);
+            state.area.move_source = false;
+            ui_shell::show_slice(&mut state);
+            state.status = "Piece in hand: click puts it down, double-click places it.".into();
+        }
+        Some(originals::Taken::Style(style)) => {
+            state.status = match style.keep() {
+                Ok(()) => format!("Style {} kept. Select ground and apply it in the slice panel.", style.name),
+                Err(error) => format!("Style not kept: {error}"),
+            };
+            state.area.forget_styles();
+            state.landform.forget();
+            state.area.style = Some(style.name.clone());
+        }
+        Some(originals::Taken::Landform(profile)) => {
+            state.dock_visible = true;
+            state.dock_tab = ui_shell::TERRAIN;
+            state.mode = landform::MODE;
+            state.sculpt_tool = SCULPT_TOOLS[landform::MODE];
+            let size = state.brush_size;
+            state.brush_size = state.landform.leave(size);
+            state.landform.radius = profile.width;
+            state.status = format!("Landform {}: click or drag on the ground. Save it in the panel to keep it.", profile.name);
+            state.landform.profile = *profile;
+        }
+        None => {}
+    }
+    if let Some(style) = state.area.compare.take() {
+        match area_tool::style_ground(&mut state, &mut edit, &mut paint, &mut streaming, &mut loaded, &mut prop_scene) {
+            Some(own) => {
+                paint.ensure_library(&client);
+                state.originals.compare(style, own, paint.library.clone(), &client);
+            }
+            None => state.status = "Select the ground to compare first.".into(),
+        }
+    }
+    state.originals.comparison(ctx);
     {
         // First run: check what is ready, and show the setup once if something is missing.
         static SETUP_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1981,6 +2121,11 @@ fn command(state: &mut ParaWorldState, name: &'static str) {
         }
         "Color Brush" | "Color Brush Properties" | "Color Palette" => {
             state.paint_tool = "Color Brush";
+            state.dock_tab = 1;
+            state.dock_visible = true;
+        }
+        "Texture Size" => {
+            state.paint_tool = "Texture Size";
             state.dock_tab = 1;
             state.dock_visible = true;
         }
@@ -2055,6 +2200,8 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                 orbit.rect=Some([rect.left(),rect.top(),rect.right(),rect.bottom()]);
                 let response=ui.allocate_rect(rect,egui::Sense::click_and_drag());
                 if !ui.input(|i| i.pointer.primary_down()) {
+                    // Before the strokes end: all it lays is one step.
+                    landform_ui::release(state, edit, paint, streaming, loaded, prop_scene, client);
                     edit.end_stroke();
                     state.stamp_drag_start = None;
                     state.stroke.release();
@@ -2189,7 +2336,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                 }
                                 if let Some((Some(hit_coords), _)) = best_hit {
                                     // A running stroke keeps its tile; the neighbours get copies.
-                                    if streaming.bound_tile != Some(hit_coords) && !edit.stroking() && !paint.stroking()
+                                    if streaming.bound_tile != Some(hit_coords) && !edit.stroking() && !paint.stroking() && !state.landform.drawing()
                                         // Not in the frame in which a stroke was written back.
                                         && !streaming.cross.tiles.values().any(|s| s.done)
                                         && (state.dock_tab != ui_shell::ZONE || primary) {
@@ -2378,11 +2525,20 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                         }
                                         decal.show_ext(hit, state.points.radius.max(1.0), 0.0, 1.0, [1.0, 0.6, 0.2], false,
                                             0, false, None);
-                                    } else if state.dock_tab == 0 && matches!(state.mode, 16 | 17) {
+                                    } else if state.dock_tab == 0 && state.mode == landform::MODE && edit.is_ready() {
+                                        if primary && ui.input(|i| i.pointer.primary_pressed()) {
+                                            landform_ui::press(state, world, radius, ctrl, edit, paint, streaming, client);
+                                        }
+                                        if primary { landform_ui::draw(state, ray, edit, paint, streaming); }
+                                        decal.show_ext(hit, radius, state.landform.profile.level, 0.5, [0.55, 0.85, 0.45], false,
+                                            0, false, None);
+                                    } else if state.dock_tab == 0 && state.mode == 17 {
                                         state.area.cursor = Some(world);
                                         if state.area.placing {
-                                            if response.clicked() {
-                                                state.area.request = Some(area_tool::Request::Paste(world));
+                                            if response.double_clicked() || (response.clicked() && shift) {
+                                                state.area.place_at(world, shift);
+                                            } else if response.clicked() {
+                                                state.area.put_down(world);
                                             }
                                         } else if primary {
                                             state.area.drag_to(world, radius, shift, ctrl, edit);
@@ -2512,6 +2668,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                     } else if state.dock_tab == 1
                                         && (state.paint_tool == "Texture Brush"
                                             || state.paint_tool == "Color Brush"
+                                            || state.paint_tool == "Texture Size"
                                             || state.paint_tool == "Color Palette")
                                     {
                                         // 4. Paint Tab (Texture Brush & Color Brush)
@@ -2522,15 +2679,19 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                                                 }
                                             }
                                             if primary {
-                                                if state.paint_tool == "Color Brush"
+                                                let sizing = state.paint_tool == "Texture Size";
+                                                if sizing || state.paint_tool == "Color Brush"
                                                     || state.paint_tool == "Color Palette"
                                                 {
-                                                    if paint.colors_ready() {
+                                                    if paint.colors_ready() && (!sizing || texture_size::allowed()) {
                                                         paint.begin();
                                                         mask_paint(paint, edit, streaming);
                                                         let saved_mode = paint.color_mode;
                                                         // Ctrl takes the paint away again, Shift smooths.
-                                                        if ctrl {
+                                                        if sizing {
+                                                            paint.color_mode = terrain_paint::ColorMode::Size(
+                                                                if ctrl || shift { texture_size::Brush::CLEAR } else { state.texture_size });
+                                                        } else if ctrl {
                                                             paint.color_mode = terrain_paint::ColorMode::Erase;
                                                         } else if shift {
                                                             paint.color_mode = terrain_paint::ColorMode::Smooth;
@@ -2673,11 +2834,20 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                 }
                 let editable = state.dock_tab == 3 && props_editable(&streaming, &loaded);
                 if editable {
+                    prop_scene.edit.prepare_kits(&client);
                     let typing = ui.ctx().egui_wants_keyboard_input();
                     if !typing {
                         ui.input(|i| {
-                            let place = &mut prop_scene.edit.placement;
-                            if i.key_pressed(egui::Key::R) { place.yaw = (place.yaw + 15.0) % 360.0; }
+                            if i.key_pressed(egui::Key::R) { prop_scene.edit.turn_key(); }
+                            if i.key_pressed(egui::Key::G) { prop_scene.edit.snap.on ^= true; }
+                            if i.key_pressed(egui::Key::J) { prop_scene.edit.snap.parts ^= true; }
+                            if i.key_pressed(egui::Key::L) { prop_scene.edit.request = Some(prop_edit::Request::Line); }
+                            if i.key_pressed(egui::Key::Enter) { prop_scene.edit.line.finish = true; }
+                            // While a line is drawn these belong to it.
+                            if prop_scene.edit.drawing_line() {
+                                if i.key_pressed(egui::Key::Backspace) { prop_scene.edit.line.points.pop(); return; }
+                                if i.key_pressed(egui::Key::Escape) { prop_scene.edit.line.clear(); return; }
+                            }
                             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                                 prop_scene.edit.request = Some(prop_edit::Request::Delete);
                             }
@@ -2703,9 +2873,9 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                             camera, camera_transform,
                             scale: camera.target_scaling_factor().unwrap_or(ui_scale) / ui_scale,
                         };
-                        let (position, pressed, down, alt, shift) = ui.input(|i| (i.pointer.latest_pos(),
+                        let (position, pressed, down, alt, shift, ctrl) = ui.input(|i| (i.pointer.latest_pos(),
                             i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.primary_down(),
-                            i.modifiers.alt, i.modifiers.shift));
+                            i.modifiers.alt, i.modifiers.shift, i.modifiers.command));
                         // A drag may leave the viewport; a click has to start inside it.
                         let mouse = prop_edit::Mouse {
                             pointer: position,
@@ -2714,6 +2884,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                             over: response.hovered(),
                             alt,
                             shift,
+                            ctrl,
                         };
                         let painter = ui.painter().with_clip_rect(rect);
                         let zone = streaming.active_map.is_some();
@@ -2746,6 +2917,16 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                     }
                 } else {
                     prop_scene.hide_ghost();
+                }
+                // Handles of a piece of ground that was put down but not placed.
+                if state.dock_tab == ui_shell::TERRAIN && state.mode == 17 && let Ok((camera, camera_transform)) = camera_query.single() {
+                    let ui_scale = orbit.ui_pixels_per_point.max(0.1);
+                    let view = prop_edit::View { camera, camera_transform,
+                        scale: camera.target_scaling_factor().unwrap_or(ui_scale) / ui_scale };
+                    let mouse = ui.input(|i| prop_edit::Mouse { pointer: i.pointer.latest_pos(),
+                        pressed: i.pointer.button_pressed(egui::PointerButton::Primary) && response.hovered(),
+                        down: i.pointer.primary_down(), over: response.hovered(), alt: i.modifiers.alt, shift: i.modifiers.shift, ctrl: false });
+                    state.area.handles(&view, &mouse, &ui.painter().with_clip_rect(rect));
                 }
                 // The selected prop's numbers, below the view.
                 if editable {
@@ -2821,7 +3002,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                             i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.primary_down(),
                             i.modifiers.alt));
                         let mouse = prop_edit::Mouse { pointer: position,
-                            pressed: pressed && response.hovered(), down, over: response.hovered(), alt, shift: false };
+                            pressed: pressed && response.hovered(), down, over: response.hovered(), alt, shift: false, ctrl: false };
                         let view = prop_edit::View { camera, camera_transform, scale };
                         let ground = |p: Vec2| streaming.raycast_zone(edit,
                             Ray3d::new(Vec3::new(p.x, 8000.0, p.y), Dir3::NEG_Y)).map(|hit| hit.y);
@@ -2879,7 +3060,7 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                             i.modifiers.alt, i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
                         let view = prop_edit::View { camera, camera_transform, scale };
                         let mouse = prop_edit::Mouse { pointer: position, pressed: pressed && response.hovered(),
-                            down, over: response.hovered(), alt, shift };
+                            down, over: response.hovered(), alt, shift, ctrl: false };
                         let hit = |ray: Ray3d| if streaming.active_map.is_some() {
                             streaming.raycast_zone(edit, ray)
                         } else {
@@ -2927,18 +3108,37 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                     }
                 }
                 if response.hovered() || response.dragged_by(egui::PointerButton::Secondary) || response.dragged_by(egui::PointerButton::Middle) {
+                    // The piece in hand takes the wheel; Ctrl still moves the view.
+                    let piece = state.dock_tab == ui_shell::TERRAIN && state.mode == 17 && state.area.in_hand();
+                    let notches: f32 = if piece { ui.input(|i| i.events.iter().map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => (delta.x + delta.y)
+                            / if matches!(unit, egui::MouseWheelUnit::Line) { 1.0 } else { 50.0 },
+                        _ => 0.0,
+                    }).sum()) } else { 0.0 };
+                    if notches != 0.0 {
+                        let (shift, alt, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt, i.modifiers.command));
+                        if !ctrl {
+                            state.status = state.area.wheel(notches, shift, alt);
+                        } else if orbit.is_first_person {
+                            orbit.fly_speed = (orbit.fly_speed * (notches * 0.1).exp()).clamp(5.0, 2500.0);
+                        } else {
+                            orbit.distance = (orbit.distance * (-notches * 0.1).exp()).clamp(3.0, 5000.0);
+                        }
+                    }
                     // With Shift held, egui reports the wheel as sideways scrolling.
                     let (scroll, shift_scroll) = ui.input(|i| (if i.modifiers.shift {
                         i.smooth_scroll_delta.x + i.smooth_scroll_delta.y
                     } else { i.smooth_scroll_delta.y }, i.modifiers.shift));
-                    if scroll.abs() > 0.1 {
+                    if scroll.abs() > 0.1 && !piece {
                         let objects = state.dock_tab == ui_shell::OBJECTS;
                         if shift_scroll && objects && prop_scene.edit.placement.model.is_some() {
+                            let turn = prop_scene.edit.wheel_turn(scroll * 0.375);
                             let place = &mut prop_scene.edit.placement;
-                            place.yaw = (place.yaw + scroll * 0.375).rem_euclid(360.0);
+                            place.yaw = (place.yaw + turn).rem_euclid(360.0);
                             state.status = format!("Turn {:.0}\u{b0} [Shift + Mouse Wheel]", place.yaw);
                         } else if shift_scroll && objects && prop_scene.edit.selected.is_some() {
-                            prop_scene.edit.spin += (scroll * 0.375).to_radians();
+                            let turn = prop_scene.edit.wheel_turn(scroll * 0.375);
+                            prop_scene.edit.spin += turn.to_radians();
                             state.status = "Turning the selection [Shift + Mouse Wheel]".into();
                         } else if shift_scroll {
                             let step = (scroll * 0.0025).clamp(-0.15, 0.15);
@@ -2953,13 +3153,15 @@ fn viewport(ui_root:&mut egui::Ui, state:&mut ParaWorldState,
                     }
                     if !ui.ctx().egui_wants_keyboard_input() {
                         let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+                        let piece_tool = state.dock_tab == ui_shell::TERRAIN && state.mode == 17;
                         let (up,down,left,right,space,c_key,q_key,e_key,shift,ctrl)=ui.input(|i|(
                             i.key_down(egui::Key::W),
                             i.key_down(egui::Key::S),
                             i.key_down(egui::Key::A),
                             i.key_down(egui::Key::D),
                             i.key_down(egui::Key::Space),
-                            i.key_down(egui::Key::C),
+                            // Ctrl+C copies ground.
+                            i.key_down(egui::Key::C) && !(piece_tool && i.modifiers.command),
                             i.key_down(egui::Key::Q),
                             i.key_down(egui::Key::E),
                             i.modifiers.shift,
@@ -3123,9 +3325,8 @@ fn dock_panels(
             if matches!(state.dock_tab, ui_shell::PAINT | ui_shell::CLUTTER) {
                 ui.horizontal(|ui| {
                     let paint_tab = state.dock_tab == ui_shell::PAINT;
-                    for tool in ["Texture Brush", "Color Brush"] {
+                    for (tool, label) in [("Texture Brush", "Textures"), ("Texture Size", "Scale"), ("Color Brush", "Colour")] {
                         let selected = paint_tab && state.paint_tool == tool;
-                        let label = if tool == "Texture Brush" { "Textures" } else { "Colour" };
                         if ui.selectable_label(selected, label).clicked() {
                             state.paint_tool = tool;
                             state.dock_tab = ui_shell::PAINT;
@@ -3162,6 +3363,9 @@ fn dock_panels(
                     (state.dock_tab == ui_shell::ZONE).then_some(state.zone_sky.page)))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if state.dock_tab != ui_shell::TERRAIN || state.mode != landform::MODE {
+                        state.brush_size = state.landform.leave(state.brush_size);
+                    }
                     match state.dock_tab {
                         ui_shell::PAINT => {
                             shaping_ui::masks(ui, edit, paint.selected_id, &mut state.aids.masks);
@@ -3176,8 +3380,10 @@ fn dock_panels(
                                 &loaded.props
                             };
                             prop_edit::panel(ui, prop_edit_state, props, editable);
+                            if editable { kit_palette::panel(ui, prop_edit_state, props, client, thumbs); }
                             ui.separator();
-                            dock_objects(ui, state, props, client, orbit, viewer, commands, prop_edit_state, thumbs, editable);
+                            dock_objects(ui, state, props, client, orbit, viewer, commands, prop_edit_state, thumbs, editable,
+                                &|| godot_project::fits(edit.source.as_deref()));
                             ui.separator();
                             terrain_extras::foundation_panel(ui, state);
                         }
@@ -3214,7 +3420,12 @@ fn dock_panels(
                                 _ => {}
                             }
                         }
-                        _ => dock_sculpt(ui, state, edit, paint.selected_id),
+                        _ => {
+                            let model = prop_edit_state.placement.model.clone();
+                            let selected = paint.selected_id;
+                            dock_sculpt(ui, state, edit, selected, &mut |ui, state|
+                                landform_ui::panel(ui, state, paint, streaming, client, model.as_deref()));
+                        }
                     }
                 });
         });
@@ -3443,8 +3654,8 @@ fn draw_tip_preview_box(ui: &mut egui::Ui, state: &mut ParaWorldState, fill_rgb:
 }
 
 /// Status names of the sculpt modes, in the order of their buttons and F keys.
-const SCULPT_TOOLS: [&str; 20] = ["Height Brush", "Smooth", "Flatten", "Noise", "Clone", "Stamp",
-    "Terrace", "Erode", "Path", "Rain", "Masks", "Sharpen", "Pinch", "Smudge", "Plane", "Protect", "Select", "Chunks", "Strata", "Points"];
+const SCULPT_TOOLS: [&str; 21] = ["Height Brush", "Smooth", "Flatten", "Noise", "Clone", "Stamp",
+    "Terrace", "Erode", "Path", "Rain", "Masks", "Sharpen", "Pinch", "Smudge", "Plane", "Protect", "Slice", "Slice", "Strata", "Points", "Landform"];
 /// Largest brush size; the radius is ten times this in metres.
 const MAX_BRUSH: f32 = 30.0;
 
@@ -3468,7 +3679,7 @@ fn mask_paint(paint: &mut terrain_paint::TerrainPaint, edit: &terrain_edit::Terr
 }
 
 fn dock_sculpt(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain_edit::TerrainEdit,
-    selected_texture: Option<u32>) {
+    selected_texture: Option<u32>, landform: &mut dyn FnMut(&mut egui::Ui, &mut ParaWorldState)) {
     let group = tools::group_of(state.mode);
     state.tool_memory.remember(state.mode);
     let mut picked = None;
@@ -3492,7 +3703,7 @@ fn dock_sculpt(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
     }
     ui.separator();
     state.adjust.show(ui);
-    sculpt_options(ui, state, edit, selected_texture);
+    if state.mode == landform::MODE { landform(ui, state) } else { sculpt_options(ui, state, edit, selected_texture) }
     ui.separator();
     terrain_extras::panels(ui, state, edit);
     dock_layers(ui, state, edit);
@@ -3503,13 +3714,6 @@ fn dock_sculpt(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain
 fn sculpt_options(ui: &mut egui::Ui, state: &mut ParaWorldState, edit: &mut terrain_edit::TerrainEdit,
     selected_texture: Option<u32>) {
     if state.mode == 17 {
-        area_tool::chunk_panel(ui, &mut state.area, edit);
-        if state.area.shape == area_tool::Shape::Paint {
-            brush_common_controls(ui, state, 0.1, true);
-        }
-        return;
-    }
-    if state.mode == 16 {
         area_tool::panel(ui, &mut state.area, edit);
         if state.area.shape == area_tool::Shape::Paint {
             brush_common_controls(ui, state, 0.1, true);
@@ -3912,7 +4116,7 @@ fn dock_paint(ui: &mut egui::Ui, state: &mut ParaWorldState, loaded: &LoadedArea
     if state.paint_tool == "Color Palette" {
         state.paint_tool = "Color Brush";
     }
-    if (state.paint_tool == "Texture Brush" || state.paint_tool == "Color Brush") && paint.ready() {
+    if matches!(state.paint_tool, "Texture Brush" | "Color Brush" | "Texture Size") && paint.ready() {
         state.terrain_view = 5;
     }
     match state.paint_tool {
@@ -4076,6 +4280,17 @@ fn dock_paint(ui: &mut egui::Ui, state: &mut ParaWorldState, loaded: &LoadedArea
                 }
             });
         }
+        "Texture Size" => {
+            if texture_size::allowed() {
+                texture_size::picker(ui, &mut state.texture_size, paint.selected_id);
+                paint_brushes(ui, state);
+                brush_common_controls(ui, state, 0.01, false);
+                ui.checkbox(&mut state.custom_tip, "Speckles").on_hover_text("Breaks the dab up with the brush tip.");
+                ui.small("Drag: make the textures there smaller or larger | Shift or Ctrl + drag: back to normal");
+            } else {
+                ui.label("The game cannot store painted texture sizes. Open a .ParaT map to use this.");
+            }
+        }
         _ => {
             let modes = [
                 (terrain_paint::ColorMode::Color, "Colour"),
@@ -4224,11 +4439,16 @@ fn clutter_palette(ui:&mut egui::Ui,state:&mut ParaWorldState,slots:&[[u32;4]],p
     }
     for (&layer,&cells) in &used {
         let Some(meta)=cat.layers.get(&layer) else { continue };
-        let texture=short_file(&meta.color_map).trim_end_matches("_Color.tex").trim_end_matches(".tex");
+        let own=own_materials::is_own(&meta.color_map);
+        let texture=short_file(&meta.color_map).trim_end_matches("_Color.tex").trim_end_matches(".tex").trim_end_matches("_albedo.png");
         egui::CollapsingHeader::new(egui::RichText::new(format!("{texture}  ({cells} chunks)")).strong())
             .id_salt(("clutter-texture",layer)).default_open(true).show(ui,|ui|{
             let ids=meta.clutter_ids;
-            if ids.iter().any(|&c|c!=ids[0]) {
+            if own {
+                if ui.button("Choose plants...").on_hover_text("Scenes of your Godot project that grow on this texture").clicked() {
+                    state.plants_window.open(layer);
+                }
+            } else if ids.iter().any(|&c|c!=ids[0]) {
                 // The usual case of "the clutter only sits in little patches": entry 0 is empty or another plant.
                 let best=ids.iter().copied().filter(|c|cat.presets.get(c).is_some_and(|p|p.density>0.0))
                     .max_by(|a,b|cat.presets[a].density.total_cmp(&cat.presets[b].density));
@@ -4252,7 +4472,7 @@ fn clutter_palette(ui:&mut egui::Ui,state:&mut ParaWorldState,slots:&[[u32;4]],p
                 let picked=state.clutter_layer_id==layer&&state.clutter_selector==preset as u8;
                 ui.horizontal(|ui|{
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        clutter_change_menu(ui,state,cat,index,layer,preset);
+                        if !own { clutter_change_menu(ui,state,cat,index,layer,preset); }
                         let mut response=ui.add(egui::Button::selectable(picked,label).truncate());
                         if let Some(p)=cat.presets.get(&cid) {
                             let models:Vec<&str>=p.assets.iter().filter(|a|!a.path.is_empty()&&a.weight>0.0)
@@ -4530,10 +4750,12 @@ fn dock_objects(
     prop_edit_state: &mut prop_edit::PropEdit,
     thumbs: &mut thumbnails::Thumbnails,
     can_place: bool,
+    own_map: &dyn Fn() -> bool,
 ) {
     ui.label(egui::RichText::new("Props & M3/I3 Model Viewer").strong().size(10.5));
     ui.separator();
     let report = viewer.preview.as_ref().and_then(|preview| {
+        if godot_project::is_scene(&preview.path) { return Some(godot_project::report(&preview.path)); }
         client.index.as_deref().map(|index| {
             client.prop_models.report(index, &preview.path)
         })
@@ -4542,7 +4764,8 @@ fn dock_objects(
     let mut scatter = None;
     let selected = prop_edit_state.selected.filter(|i| !prop_edit_state.is_removed(*i))
         .and_then(|i| props.iter().find(|p| p.index == i)).and_then(|p| p.model_path.as_deref())
-        .map(|m| m.to_ascii_lowercase().replace('\\', "/"));
+        .map(kit_links::key);
+    let can_place = can_place && (!viewer.shows_scenes() || own_map());
     viewer.show(ui, client.index.as_deref(), &report, commands, &mut state.pending_model_load,
         thumbs, can_place, prop_edit_state.placement.model.as_deref(), selected.as_deref(), &mut place,
         &mut scatter);

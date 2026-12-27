@@ -134,7 +134,7 @@ pub struct TerrainHeightBlend {
     pub offset: f32,
 }
 
-#[derive(Debug,Clone)]
+#[derive(Debug,Clone,PartialEq)]
 pub struct WorldLayer {
     pub id:u32,
     pub color_map:String,
@@ -187,6 +187,8 @@ pub struct ClutterAsset {
     pub path:String,
     pub weight:f32,
     pub min_scale:f32,
+    /// 1 in the game's table; plants of own maps can grow larger.
+    pub max_scale:f32,
     pub rotation_min:f32,
     pub rotation_max:f32,
     pub flags:u32,
@@ -198,6 +200,8 @@ pub struct WorldClutter {
     pub name:String,
     pub density:f32,
     pub flags:u32,
+    /// Steepest ground in degrees, 0 = any (own maps only).
+    pub max_slope:f32,
     pub assets:[ClutterAsset;6],
 }
 pub fn world_clutters(table:&Table)->Result<HashMap<u32,WorldClutter>,String>{
@@ -227,6 +231,7 @@ pub fn world_clutters(table:&Table)->Result<HashMap<u32,WorldClutter>,String>{
                     .and_then(Value::as_text).unwrap_or("").to_string(),
                 weight:number(row,&format!("assetWeight{suffix}"),0.0),
                 min_scale:number(row,&format!("minScale{suffix}"),1.0),
+                max_scale:1.0,
                 rotation_min:number(row,&format!("rotationMin{suffix}"),0.0),
                 rotation_max:number(row,&format!("rotationMax{suffix}"),0.0),
                 flags:int(row,&format!("flag{suffix}")),
@@ -234,7 +239,7 @@ pub fn world_clutters(table:&Table)->Result<HashMap<u32,WorldClutter>,String>{
             }
         });
         let name=table.get(row,"Description").and_then(Value::as_text).unwrap_or("").to_string();
-        result.insert(id,WorldClutter{id,name,density,flags,assets});
+        result.insert(id,WorldClutter{id,name,density,flags,max_slope:0.0,assets});
     }
     Ok(result)
 }

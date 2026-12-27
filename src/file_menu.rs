@@ -123,7 +123,8 @@ impl FileMenu {
         if seen == self.seen { return; }
         self.seen = seen.to_owned();
         if seen.is_empty() { return; }
-        let place = if zone { Place::Zone(seen.into()) } else {
+        let place = if let Some(map) = streaming.own_map() { Place::Parat(map.dir_path.clone()) }
+            else if zone { Place::Zone(seen.into()) } else {
             parat::linked(Path::new(seen)).map_or_else(|| Place::Area(seen.into()), Place::Parat)
         };
         remember(self.recent(), place);
@@ -182,6 +183,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ParaWorldState, streaming: &WorldStre
     let tile = zone.is_none() && loaded.tile.is_some();
     let path = PathBuf::from(&state.area_path);
     let own = if tile { parat::linked(&path) } else { None };
+    let own_map = streaming.own_map().is_some();
     let name = zone.map(|m| m.name.clone())
         .or_else(|| own.as_deref().or(tile.then_some(path.as_path()))
             .and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()))
@@ -230,7 +232,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ParaWorldState, streaming: &WorldStre
         ui.separator();
         ui.label(egui::RichText::new(name).weak());
         if zone.is_some() || tile {
-            let help = if own.is_some() { "Writes back into the .ParaT file" }
+            let help = if own.is_some() || own_map { "Writes back into the .ParaT file" }
                 else { "Writes into the game folder, then hands it to client and server" };
             if menu_row(ui, "Save", "Save", "Ctrl+S", true).on_hover_text(help).clicked() {
                 crate::command(state, "Save");
@@ -255,6 +257,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut ParaWorldState, streaming: &WorldStre
                     ui.close();
                 }
             });
+            if let Some(parat) = own.as_ref().filter(|p| client.ready() && own_materials::map_folder(p).is_some())
+                && menu_row(ui, "World", "Show the whole map", "", true)
+                    .on_hover_text("Open all tiles of this .ParaT map").clicked() {
+                leave = Some(Leave::Open(Place::Parat(parat.clone())));
+                ui.close();
+            }
             if own.is_none() && has_neighbours(client, &path)
                 && menu_row(ui, "World", "Show the whole map", "", true)
                     .on_hover_text("Open the map this tile belongs to").clicked() {
@@ -281,7 +289,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ParaWorldState, streaming: &WorldStre
             leave = Some(Leave::Command("New .ParaT map..."));
             ui.close();
         }
-        let open = own.is_some() && own_materials::folder().is_some();
+        let open = (own.is_some() || own_map) && own_materials::folder().is_some();
         for (label, command) in [("Add texture...", "Add texture to .ParaT map..."),
             ("Textures and materials...", ".ParaT materials...")] {
             if ui.add_enabled(open, egui::Button::new(label))
@@ -388,6 +396,11 @@ pub fn run(ctx: &egui::Context, state: &mut ParaWorldState, edit: &mut TerrainEd
     }
 }
 
+/// Open a `.ParaT` map folder as a whole.
+pub fn open_own(state: &mut ParaWorldState, paint: &mut TerrainPaint, client: &ClientFiles, folder: &Path) -> Result<(), String> {
+    open(state, paint, client, &Place::Parat(folder.to_path_buf()))
+}
+
 fn load(state: &mut ParaWorldState, path: PathBuf, alone: bool) {
     state.area_standalone = alone;
     state.area_path = path.to_string_lossy().into_owned();
@@ -401,11 +414,28 @@ fn open(state: &mut ParaWorldState, paint: &mut TerrainPaint, client: &ClientFil
             load(state, first_tile(client, name)?, false);
             state.show_map = true;
         }
-        Place::Area(path) | Place::Parat(path) if !path.is_file() =>
+        Place::Area(path) | Place::Parat(path) if !path.exists() =>
             return Err(format!("The file is gone: {}", path.display())),
         Place::Area(path) => load(state, path.clone(), true),
         Place::Parat(path) => {
-            own_materials::set(own_materials::map_folder(path).as_deref())?;
+            let folder = if path.is_dir() { Some(path.clone()) } else { own_materials::map_folder(path) };
+            own_materials::set(folder.as_deref())?;
+            if let Some(folder) = &folder { crate::godot_project::for_map(folder); }
+            if let Some(folder) = folder.filter(|_| client.ready()) {
+                let areas = parat::open_map(&folder)?;
+                // The same spelling of the path as the working files use.
+                let folder = areas.first().and_then(|a| parat::linked(a)).and_then(|p| own_materials::map_folder(&p)).unwrap_or(folder);
+                let map = crate::own_map::discovery(&folder, areas)?;
+                let first = map.tiles.values().find(|a| parat::linked(a).as_deref() == Some(path.as_path()))
+                    .or_else(|| map.tiles.get(&map.center_tile())).or_else(|| map.tiles.values().next()).cloned()
+                    .ok_or("The map has no tiles")?;
+                state.status = format!("Opened {} with {} tile(s). M shows the tiles.", map.name, map.tiles.len());
+                state.own_map = Some(map);
+                paint.reload_library();
+                load(state, first, false);
+                state.show_map = true;
+                return Ok(());
+            }
             let area = parat::open(path)?;
             paint.reload_library();
             load(state, area, true);

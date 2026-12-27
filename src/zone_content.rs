@@ -133,7 +133,7 @@ fn title(kind: Kind) -> &'static str {
     KINDS.iter().find(|k| k.0 == kind).map_or("", |k| k.1)
 }
 
-fn number(table: &Table, row: &[Value], column: &str) -> u32 {
+pub(crate) fn number(table: &Table, row: &[Value], column: &str) -> u32 {
     table.get(row, column).and_then(Value::as_id).unwrap_or(0)
 }
 

@@ -374,7 +374,7 @@ pub fn run(state: &mut crate::ParaWorldState, edit: &mut TerrainEdit, paint: &mu
     label
 }
 
-fn carry_out(request: Request, edit: &mut TerrainEdit, paint: &mut TerrainPaint, streaming: &mut WorldStreaming)
+pub(crate) fn carry_out(request: Request, edit: &mut TerrainEdit, paint: &mut TerrainPaint, streaming: &mut WorldStreaming)
     -> Option<&'static str> {
     let step = !matches!(request, Request::Rename(..) | Request::Lock(..) | Request::Shift(..));
     let label = match &request {

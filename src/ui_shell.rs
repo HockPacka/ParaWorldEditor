@@ -37,10 +37,34 @@ fn choose(state: &mut ParaWorldState, tab: usize) {
     }
 }
 
+/// Bring the slice tool to the front.
+pub fn show_slice(state: &mut ParaWorldState) {
+    state.dock_visible = true;
+    state.dock_tab = TERRAIN;
+    state.mode = 17;
+    state.sculpt_tool = crate::SCULPT_TOOLS[17];
+}
+
 /// Number keys choose the tool, M shows the map, +/- change the brush size.
 pub fn keys(ctx: &egui::Context, state: &mut ParaWorldState) {
+    // The old number of the selection tool, kept in saved brushes.
+    if state.mode == 16 { state.mode = 17; }
     if ctx.egui_wants_keyboard_input() {
         return;
+    }
+    if state.dock_tab == TERRAIN {
+        let (copy, cut, paste) = ctx.input(|i| {
+            let alone = i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt;
+            let key = |key| alone && i.key_pressed(key);
+            (key(egui::Key::C), key(egui::Key::X), key(egui::Key::V))
+        });
+        if state.mode == 17 && (copy || cut) {
+            state.area.request = Some(if cut { crate::area_tool::Request::Cut } else { crate::area_tool::Request::Copy });
+        } else if paste {
+            state.status = state.area.take_in_hand().into();
+            if state.area.placing { state.mode = 17; }
+        }
+        if state.mode == 17 { state.sculpt_tool = crate::SCULPT_TOOLS[17]; }
     }
     ctx.input(|i| {
         if i.modifiers.command || i.modifiers.alt {
@@ -65,9 +89,11 @@ pub fn keys(ctx: &egui::Context, state: &mut ParaWorldState) {
                 }
             }
         }
-        // Esc in the chunk tool lets go of the drag, the copy in hand, then the selection.
-        if i.key_pressed(Key::Escape) && state.dock_tab == TERRAIN && matches!(state.mode, 16 | 17) {
-            state.area.release = true;
+        // Esc in the slice tool lets go of the drag, the piece in hand, then the selection.
+        if state.dock_tab == TERRAIN && state.mode == 17 {
+            if i.key_pressed(Key::Escape) { state.area.release = true; }
+            if i.key_pressed(Key::Enter) { state.area.confirm(); }
+            if i.key_pressed(Key::R) { state.area.turn(90.0); }
         }
         if i.key_pressed(Key::Escape) && state.dock_tab == TERRAIN && state.mode == crate::points::MODE {
             state.points.escape = true;
@@ -347,8 +373,12 @@ pub fn map_window(ctx: &egui::Context, state: &mut ParaWorldState,
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(66.0, -30.0))
         .resizable(false).default_width(230.0)
         .show(ctx, |ui| {
-            let Some(map) = streaming.active_map.as_ref() else { return };
-            render_zone_radar(ui, map, streaming, orbit);
+            if streaming.own_map().is_some() {
+                if let Some(coords) = crate::own_map::tile_grid(ui, streaming, orbit) { state.add_tile = Some(coords); }
+                ui.small("Click a tile to go there, + to add one.");
+            } else if let Some(map) = streaming.active_map.as_ref() {
+                render_zone_radar(ui, map, streaming, orbit);
+            }
             ui.add(egui::Slider::new(&mut streaming.streaming_radius, 1..=3).text("load radius"));
             ui.add(egui::Slider::new(&mut orbit.fly_speed, 5.0..=1500.0)
                 .logarithmic(true).text("speed"));
@@ -453,16 +483,25 @@ pub fn windows(ctx: &egui::Context, state: &mut ParaWorldState, loaded: &LoadedA
                 ("Alt + click, twice", "Plane brush: two points define the slope"),
                 ("Shift / Ctrl + click", "Points: add a point / take one away"),
                 ("Esc", "Points: let go of the drag, then of the points"),
-                ("Esc", "Chunk tool: let go of the drag, the copy, then the selection"),
+                ("", "Slice (pieces of ground)"),
+                ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut the selected ground / take the piece in hand"),
+                ("Click, then Enter", "Put the piece down, adjust it, place it"),
+                ("Double-click", "Place at once (Shift + click: and keep the piece in hand)"),
+                ("Wheel / Shift / Alt + wheel", "Turn / lift / resize the piece (Ctrl + wheel: zoom)"),
+                ("R", "Turn the piece by 90 degrees"),
+                ("Esc", "Let go of the drag, the piece, then the selection"),
                 ("", "Paint"),
                 ("Shift + drag", "Texture brush: erase"),
                 ("Ctrl (held)", "Colour brush: take the colour away again"),
                 ("Shift (held)", "Colour brush: smooth"),
                 ("", "Objects"),
                 ("F1 - F4", "Select, move, rotate, scale"),
+                ("G / Ctrl (held)", "Snap to the grid on or off / the opposite while held"),
+                ("L", "Draw the object as a line: walls, fences, ways (Enter ends it)"),
+                ("J / Ctrl (held)", "Join parts of a kit on or off / place freely while held"),
                 ("Click / Shift + click", "Select / add to the selection"),
                 ("Alt + drag", "On an object: resize it. On the ground with a model in hand: size the new one"),
-                ("R", "Turn the model in hand by 15 degrees"),
+                ("R", "Turn the model in hand or the selection by 15 degrees, or by the turn step"),
                 ("Shift + wheel", "Turn the model in hand or the selection"),
                 ("V", "Duplicate"),
                 ("Delete or Backspace", "Delete"),
@@ -501,7 +540,8 @@ pub fn tile_tool(ui: &mut egui::Ui, state: &mut ParaWorldState, loaded: &mut Loa
     let tile = path.as_deref().zip(loaded.tile.as_ref());
     let changed = if state.dock_tab == WATER {
         // Water depths follow the terrain as edited, saved or not.
-        water_tool::panel(ui, &mut state.water_tool, selected, tile, &edit.changes())
+        water_tool::panel(ui, &mut state.water_tool, selected, tile,
+            &tile.map(|(_, area)| water_tool::unsaved(area, edit)).unwrap_or_default())
             .inspect(|_| state.water_tool.refresh = path.clone())
     } else {
         zone_sky::panel(ui, &mut state.zone_sky, &mut state.selected_cell, tile,

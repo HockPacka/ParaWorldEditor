@@ -270,7 +270,7 @@ fn bc1_decode(block:[u8;8])->[[f32;3];16]{
 
 /// Encode a 4x4 block of RGB layer weights. With a bit 18 block the correction
 /// carries what the single BC1 line of bit 17 cannot express.
-fn encode_weight_block(target:&[[f32;3];16],corrected:bool)->([u8;8],[u8;8]){
+pub(super) fn encode_weight_block(target:&[[f32;3];16],corrected:bool)->([u8;8],[u8;8]){
     let bytes=|v:&[f32;3]|v.map(|c|(c.clamp(0.0,1.0)*255.0).round() as u8);
     let mut base=bc1_encode(std::array::from_fn(|i|bytes(&target[i])));
     if !corrected{return (base,neutral_correction_block());}

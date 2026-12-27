@@ -142,6 +142,8 @@ pub struct WorldStreaming {
     pub zone_entities: Vec<Entity>,
     /// Tiles with prop edits; they stay loaded.
     pub prop_pinned: HashSet<ZoneTileCoords>,
+    /// Tiles whose water or sky was changed; their file does not show it yet.
+    area_pinned: HashSet<ZoneTileCoords>,
     /// Tiles whose saved file has its own props.
     pub prop_saved: HashSet<ZoneTileCoords>,
     prop_serial: usize,
@@ -177,6 +179,7 @@ impl Default for WorldStreaming {
             zone_props: Vec::new(),
             zone_entities: Vec::new(),
             prop_pinned: HashSet::new(),
+            area_pinned: HashSet::new(),
             prop_saved: HashSet::new(),
             prop_serial: 0,
             generation: 0,
@@ -360,6 +363,35 @@ impl WorldStreaming {
 
         let discovery = MapDiscovery::scan_dir(&map_root)?;
         self.ensure_worker(index);
+        self.show_map(discovery, orbit, commands);
+        Ok(())
+    }
+
+    /// Open all tiles of a `.ParaT` map folder.
+    pub fn open_own(&mut self, map: MapDiscovery, client_files: &ClientFiles, orbit: &mut OrbitCamera, commands: &mut Commands)
+        -> Result<(), String> {
+        let index = client_files.index.as_ref().ok_or("ClientData is not indexed yet")?;
+        self.restart_workers();
+        self.ensure_worker(index);
+        self.show_map(map, orbit, commands);
+        Ok(())
+    }
+
+    /// The open map if it is a `.ParaT` map folder.
+    pub fn own_map(&self) -> Option<&MapDiscovery> {
+        self.active_map.as_ref().filter(|m| crate::own_materials::folder().is_some_and(|f| f == m.dir_path))
+    }
+
+    /// The loading threads keep the material list they were started with: start them again.
+    pub fn restart_workers(&mut self) {
+        let Some(index) = self.cached_index.take() else { return };
+        (self.sender, self.receiver, self.cached_layers) = (None, None, None);
+        self.in_flight.clear();
+        self.ensure_worker(&index);
+    }
+
+    fn show_map(&mut self, discovery: MapDiscovery, orbit: &mut OrbitCamera, commands: &mut Commands) {
+        let map_name = discovery.name.clone();
 
         // Unload any previously loaded tiles
         self.clear_all(commands);
@@ -381,8 +413,6 @@ impl WorldStreaming {
             self.active_map.as_ref().unwrap().tiles.len(),
             center_tile.to_hex()
         );
-
-        Ok(())
     }
 
     /// Clear all loaded tiles and despawn their entities.
@@ -399,6 +429,7 @@ impl WorldStreaming {
                 entity.despawn();
             }
         }
+        self.area_pinned.clear();
         for (_, tile) in self.loaded_tiles.drain() {
             if let Some(t) = tile.terrain_entity {
                 if let Ok(mut ent) = commands.get_entity(t) {
@@ -664,7 +695,8 @@ impl WorldStreaming {
     }
 
     pub fn replace_area(&mut self, path: &std::path::Path, area: &wildstar_formats::area::RawArea) {
-        if let Some(tile) = self.loaded_tiles.values_mut().find(|t| t.path == path) {
+        if let Some((coords, tile)) = self.loaded_tiles.iter_mut().find(|(_, t)| t.path == path) {
+            self.area_pinned.insert(*coords);
             tile.cell_skies_zones = Self::sky_cells(area);
             tile.raw_area = std::sync::Arc::new(area.clone());
         }
@@ -1136,6 +1168,7 @@ pub fn update_world_streaming(
             && streaming.bound_tile != Some(**coords)
             && !streaming.pending.contains_key(*coords)
             && !streaming.composing.contains_key(*coords)
+            && !streaming.area_pinned.contains(*coords)
             && !streaming.prop_pinned.contains(*coords))
         .copied()
         .collect();
@@ -1324,7 +1357,7 @@ mod zone_save_tests {
         let mut streaming = WorldStreaming::default();
         let tile = tile(coords, "zone.area");
         let cells = (0..256).map(|i| (i, wildstar_formats::area::zone_write::CellAssign {
-            zone: Some(42), sky: Some(216),
+            zone: Some(42), sky: Some(216), ..Default::default()
         })).collect();
         let after = RawArea::from_bytes(tile.raw_area.with_zone_sky(&cells).unwrap()).unwrap();
         streaming.loaded_tiles.insert(coords, tile);

@@ -429,6 +429,11 @@ pub fn raycast_height_grid(heights: &[f32], present: &[bool], origin: Vec2, ray:
         return None;
     }
     let direction = *ray.direction;
+    // Straight down is a plain height lookup, from any height above the ground.
+    if direction.y < -0.999_999 {
+        let height = surface_height_from(heights, present, origin, Vec2::new(ray.origin.x, ray.origin.z))?;
+        return (height <= ray.origin.y).then(|| ray.origin.with_y(height));
+    }
 
     // Compute horizontal X/Z slab intersection with [origin - 256, origin + 256]
     let min_x = origin.x - 256.0;
@@ -1246,6 +1251,15 @@ mod raycast_tests {
     }
 
     /// A grazing ray that cuts only the top of a one-vertex-wide ridge.
+    #[test]
+    fn a_look_straight_down_finds_the_ground_from_far_above() {
+        let (heights, present) = (vec![12.5; GRID * GRID], vec![true; GRID * GRID]);
+        let down = |y: f32| raycast_height_grid(&heights, &present, Vec2::ZERO,
+            Ray3d::new(Vec3::new(3.0, y, 5.0), Dir3::NEG_Y));
+        assert_eq!(down(8000.0), Some(Vec3::new(3.0, 12.5, 5.0)));
+        assert_eq!(down(0.0), None);
+    }
+
     #[test]
     fn a_thin_crest_is_not_stepped_over() {
         let mut heights = vec![0.0; GRID * GRID];

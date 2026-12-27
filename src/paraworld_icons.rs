@@ -46,7 +46,7 @@ fn select(name: &str) -> Option<(Icon, Color32)> {
         "Flatten" => (Lower, GREEN),
         "Noise" => (Noise, GREEN),
         "Clone" | "Stamp" => (Stamp, GREEN),
-        "Terrain Paint" | "Paint" | "Texture Brush" | "Texture Brush Properties" => (Brush, GREEN),
+        "Terrain Paint" | "Paint" | "Texture Brush" | "Texture Brush Properties" | "Texture Size" => (Brush, GREEN),
         "Color Brush" | "Color Brush Properties" | "Color Palette" => (Palette, GREEN),
         "Props" | "Prop Models" | "Prop Interiors" | "Prop Viewer" => (Cube, PURPLE),
         "Object List" | "Group" => (Layers, PURPLE),

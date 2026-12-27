@@ -396,8 +396,8 @@ fn changed<'a>(shown: &Shown, edits: &'a mut Edits, id: u32) -> Result<&'a mut C
 pub fn place(spawn: &Spawn) -> Result<u32, String> {
     edit(|shown, edits| {
         let id = edits.placed.iter().map(|p| p.0 + 1).max().unwrap_or(OWN_IDS);
-        let look = shown.looks.get(&spawn.creature).copied().unwrap_or(Look { kind: 0,
-            display: spawn.display, outfit: 0, factions: [Some(spawn.faction); 2] });
+        let look = shown.looks.get(&spawn.creature).copied().unwrap_or(Look { kind: spawn.kind,
+            display: spawn.display, outfit: spawn.outfit, factions: [Some(spawn.faction); 2] });
         let mut new = json!({
             "id": id, "entity_type": look.kind, "creature_id": spawn.creature, "quest_checklist_idx": 0,
             "position": spawn.position.map(f64::from), "rotation": [f64::from(spawn.yaw), 0.0, 0.0],
@@ -586,7 +586,7 @@ mod tests {
         set_level_of(npcs[0].id, 9).unwrap();
         delete(npcs[1].id).unwrap();
         let spawn = |world, creature| Spawn { world, creature, area: 3, position: [5.0, 6.0, 7.0], yaw: 0.25,
-            level: 12, faction: 1, display: 55 };
+            level: 12, faction: 1, display: 55, outfit: 4, kind: 12 };
         let own = place(&spawn(60, 7)).unwrap();
         place(&spawn(99, 1234)).unwrap();
         finish();
@@ -605,7 +605,7 @@ mod tests {
         // The look of a shipped creature, and the client's where there is none.
         assert_eq!(zones[1]["creature_spawns"][1]["display_info"], 9);
         assert_eq!(zones[1]["creature_spawns"][1]["faction2"], 171);
-        assert_eq!(zones[2]["creature_spawns"][0]["display_info"], 55);
+        assert_eq!(zones[2]["creature_spawns"][0]["display_info"], 55); assert_eq!((&zones[2]["creature_spawns"][0]["entity_type"], &zones[2]["creature_spawns"][0]["outfit_info"]), (&json!(12), &json!(4)));
         assert_eq!(read(&files.designed.join("creature_spawns.json")).unwrap(), CAPTURED);
 
         // Read again: the same as shown before, and it can be changed further.

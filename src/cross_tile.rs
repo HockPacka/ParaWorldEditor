@@ -130,6 +130,17 @@ pub(crate) fn origin_of(coords: ZoneTileCoords) -> Vec2 {
     Vec2::new(centre[0], centre[2])
 }
 
+impl Workspace {
+    /// What the stroke before changed may not be on screen yet: draw it with this one.
+    /// Without it the ground keeps its old form, or cells show their old textures.
+    fn carry(&mut self, before: Option<&Workspace>) {
+        let Some(before) = before else { return };
+        self.show_heights |= before.show_heights;
+        self.show_paint |= before.show_paint;
+        self.paint.rebuild_pending |= before.paint.rebuild_pending;
+    }
+}
+
 impl WorldStreaming {
     /// A working copy of a loaded tile, taking over its layers from `main`.
     pub(crate) fn workspace(&self, coords: ZoneTileCoords, main: &mut TerrainEdit, painter: &TerrainPaint) -> Option<Workspace> {
@@ -144,6 +155,7 @@ impl WorldStreaming {
                 let _ = space.paint.load_colors(tint, &tile.raw_area);
             }
         }
+        space.paint.rebuild_pending |= tile.splat_rebuild_pending;
         space.paint.mode = painter.mode;
         space.paint.coverage_limit = painter.coverage_limit;
         space.paint.color = painter.color;
@@ -156,6 +168,15 @@ impl WorldStreaming {
         let mut patch = edit.patch_with(bound.options.masks.curve_margin());
         self.read_patch(&mut patch, bound);
         patch
+    }
+
+    /// Height of the ground as it is now, on any loaded tile or the single open one.
+    pub fn surface(&self, edit: &TerrainEdit, at: Vec2) -> Option<f32> {
+        if self.active_map.is_none() { return edit.surface_height(at); }
+        let coords = ZoneTileCoords::from_world_pos(at.x, at.y);
+        if self.bound_tile == Some(coords) && edit.is_ready() { return edit.surface_height(at); }
+        let grid = self.loaded_tiles.get(&coords)?.cached_heights.as_ref()?;
+        crate::terrain_edit::surface_height_from(&grid.heights, &grid.present, origin_of(coords), at)
     }
 
     /// Give the stroke that just began on the bound tile its masks.
@@ -185,8 +206,8 @@ impl WorldStreaming {
         for coords in wanted {
             let mut space = match self.cross.tiles.remove(&coords) {
                 Some(space) if !space.done => space,
-                _ => match self.workspace(coords, edit, paint) {
-                    Some(space) => space,
+                old => match self.workspace(coords, edit, paint) {
+                    Some(mut space) => { space.carry(old.as_ref()); space }
                     None => continue,
                 },
             };
@@ -273,10 +294,15 @@ impl WorldStreaming {
         let wanted: Vec<ZoneTileCoords> = self.loaded_tiles.keys().copied()
             .filter(|&c| c != bound && touches(c)).collect();
         for coords in wanted {
+            let mut unseen = None;
             let (mut space, stored) = match self.cross.tiles.remove(&coords) {
                 Some(space) if !space.done => (space, true),
                 old => match self.workspace(coords, edit, paint) {
-                    Some(space) => (space, false),
+                    Some(mut space) => {
+                        space.carry(old.as_ref());
+                        unseen = old;
+                        (space, false)
+                    }
                     None => {
                         if let Some(old) = old { self.cross.tiles.insert(coords, old); }
                         continue;
@@ -294,6 +320,7 @@ impl WorldStreaming {
             } else {
                 // Only read: hand the layers back.
                 edit.reclaim(&mut space.edit);
+                if let Some(old) = unseen { self.cross.tiles.insert(coords, old); }
             }
         }
     }
@@ -370,6 +397,7 @@ impl WorldStreaming {
             .collect();
         for coords in wanted {
             let Some(mut space) = self.workspace(coords, edit, paint) else { continue };
+            space.carry(self.cross.tiles.get(&coords));
             space.show_heights = space.edit.apply_path(samples);
             if let Some(tile) = self.loaded_tiles.get_mut(&coords) && space.show_heights {
                 tile.cached_heights = space.edit.grid();
@@ -405,12 +433,13 @@ impl WorldStreaming {
             painted.extend(space.paint.take_steps().into_iter()
                 .map(|step| TileStep { coords, heights: None, paint: Some(step) }));
             let before = self.loaded_tiles.get(&coords).filter(|_| !space.edit.has_changes())
-                .map(|t| (t.raw_area.clone(), t.splat_weight_overlay.clone()));
+                .map(|t| (t.raw_area.clone(), t.splat_weight_overlay.clone(), t.splat_tint.clone()));
             self.save_tile(coords, &space.edit, &mut space.paint, &ClutterPaint::default());
-            if let (Some((area, overlay)), Some(tile)) = (before, self.loaded_tiles.get(&coords))
+            if let (Some((area, overlay, tint)), Some(tile)) = (before, self.loaded_tiles.get(&coords))
                 && let Some(grid) = &tile.cached_heights {
-                let cells = crate::clutter_field::changed_cells((&area, grid, overlay.as_deref().map(|o| &o[..])),
-                    (&tile.raw_area, grid, tile.splat_weight_overlay.as_deref().map(|o| &o[..])));
+                let cells = crate::clutter_field::changed_cells((&area, grid, overlay.as_deref().map(|o| &o[..]), tint.as_deref().map(|t| &t[..])),
+                    (&tile.raw_area, grid, tile.splat_weight_overlay.as_deref().map(|o| &o[..]),
+                        tile.splat_tint.as_deref().map(|t| &t[..])));
                 self.cross.cells.1.insert(coords, cells);
             }
             edit.reclaim(&mut space.edit);
@@ -489,6 +518,7 @@ impl WorldStreaming {
             let Some(mut space) = self.workspace(coords, edit, paint) else { continue };
             space.show_heights = step.heights.is_some();
             space.show_paint = step.paint.is_some();
+            space.carry(self.cross.tiles.get(&coords));
             inverse.push(TileStep { coords,
                 heights: step.heights.map(|s| space.edit.swap_step(s)),
                 paint: step.paint.map(|s| space.paint.swap_step(s)) });
@@ -691,6 +721,35 @@ pub(crate) mod tests {
         assert_eq!(height(&streaming, east, middle), 0.0);
         assert!(streaming.step_back(true, false, &mut edit, &mut paint));
         assert_eq!(height(&streaming, east, middle), own);
+    }
+
+    /// A script raises the ground and paints it in the same frame.
+    #[test]
+    fn paint_after_a_height_stroke_keeps_the_new_ground_to_be_drawn() {
+        let (west, east) = (ZoneTileCoords::new(64, 64), ZoneTileCoords::new(64, 65));
+        let mut streaming = WorldStreaming::default();
+        for coords in [west, east] { streaming.loaded_tiles.insert(coords, flat_tile(coords)); }
+        streaming.bound_tile = Some(west);
+        streaming.active_map = Some(wildstar_formats::zone::MapDiscovery {
+            name: String::new(), dir_path: Default::default(), tiles: Default::default(),
+            min_z: 64, max_z: 64, min_x: 64, max_x: 65 });
+        let mut edit = TerrainEdit::default();
+        edit.load_from_grid(std::path::Path::new("cross-test-64.area"), &flat_tile(west).cached_heights.unwrap(), origin_of(west));
+        let mut paint = TerrainPaint::default();
+        let at = origin_of(east);
+        let hill = [(crate::area_ops::key(at), 9.0)].into();
+        assert!(crate::area_tool::write_heights(&hill, &mut edit, &mut paint, &mut streaming));
+        edit.end_stroke();
+        streaming.finish_stroke(&mut edit, &mut paint);
+        for painted in [false, true] {
+            streaming.for_tiles((at, at), &mut edit, &mut paint, &mut |_, _| (false, painted));
+            assert!(streaming.cross.tiles[&east].show_heights);
+        }
+        // New textures in the cells are not forgotten by the next stroke either.
+        let space = streaming.cross.tiles.get_mut(&east).unwrap();
+        (space.done, space.paint.rebuild_pending) = (true, true);
+        streaming.for_tiles((at, at), &mut edit, &mut paint, &mut |_, _| (true, false));
+        assert!(streaming.cross.tiles[&east].paint.rebuild_pending);
     }
 
     /// A stroke of the default height brush centred at `centre`, as the

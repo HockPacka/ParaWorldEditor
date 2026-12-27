@@ -9,14 +9,14 @@ Built in Rust with Bevy. It reads and writes the real game files, so your work i
 
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue)
-![Version](https://img.shields.io/badge/version-0.0.1_alpha-yellow)
+![Version](https://img.shields.io/badge/version-0.0.2_alpha-yellow)
 ![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)
 
 </div>
 
 > **Not affiliated with NCSOFT or Carbine. No game data is included: you need your own WildStar client.** See [NOTICE.md](NOTICE.md).
 >
-> **Version 0.0.1 (Alpha).** Expect missing features and rough edges.
+> **Version 0.0.2 (Alpha).** Expect missing features and rough edges.
 >
 > **Heads up:** this program was written **entirely with AI** (see [About this project](#about-this-project)). It is checked against real
 > game files and automated tests, not by a large group of users. Back up your game folder and your maps before you edit them.
@@ -84,8 +84,12 @@ The format descriptions we worked out are in [docs/](docs/): [area](docs/area_fo
 * Path, ramp and river tools; holes; protection masks (by slope, height or texture)
 * Combine modes (add, raise only, carve only, soft merge), slope limit and minimum / maximum height limits
 * Falloff curves, custom brush tips, symmetry, stroke spacing, brush presets
-* Selections, chunk copy and paste, height layers for one tile or the whole zone
-* Copy a piece of ground with textures, colour and objects and place it elsewhere, also on another map
+* Selections, chunk copy and paste with textures, objects, water, zones and sky, height layers for one tile or the whole zone
+* **Slice tool:** copy or cut a piece of ground (`Ctrl+C` / `Ctrl+X`), press `Ctrl+V` and it follows the mouse as a preview with textures, water and objects. Turn, lift and resize it with the wheel or with handles, with a soft seam to the ground around it. Works across maps
+* Library for pieces with folders, search and favourites
+* **Original maps:** see any map of your client from above, find a region by name, drag a frame and take that ground in hand while your own map stays open
+* **Styles:** measure which textures and ground colours a region shows at which slope and height, paint your own ground like it, and compare both side by side with numbers
+* **Landform brush:** draw a hill, ridge, cliff, path or river bed in one stroke. It shapes the ground and lays textures, ground colour, small plants and objects where they belong. Every part can be switched off, profiles can be saved, or learnt from a piece of ground
 * Brushes work across tile borders; new empty tiles can be made (`docs/editor/README_NEW_AREA.md`)
 
 **Painting**
@@ -105,6 +109,8 @@ The format descriptions we worked out are in [docs/](docs/): [area](docs/area_fo
 
 **Workflow**
 * File menu for new maps, opening maps and tiles, and settings
+* **Scripts and recipes:** an AI client can build a mountain or a meadow from one script: heights, textures, colour and objects in one undo step, with previews before anything changes. Nine recipes and 78 painting masks are included
+* **Map check:** holes, gaps between tiles, spikes, floating or buried objects and water hanging in the air
 * **AI clients** can work in the open zone through a built-in MCP server (off by default, see [Using the editor from an AI client](#using-the-editor-from-an-ai-client-mcp))
 * One undo history for all tools (`Ctrl+Z` / `Ctrl+Y`) and autosave of tiles
 * Pen pressure for size and strength, where the tablet reports it
@@ -198,12 +204,37 @@ claude mcp add --transport http paraworld http://127.0.0.1:4517/mcp
 
 The client can open zones, move the camera, take screenshots, read and shape the ground, paint textures, place objects
 and NPCs, change the sky, undo and save. Terrain, painting and objects are normal undo steps and are only kept when saved. NPC changes
-reach the server at once. The sky is not part of undo.
+reach the server at once and have no undo.
+
+To plan and check its work the client can draw the map from above (heights, slopes, real colours or textures, with coordinates),
+look at pictures of models before placing them, test how steep a way is, and search the map for floating, buried or doubled objects,
+holes, spikes and gaps between tiles.
+
+For landforms it can raise ridges and dig valleys with side branches, let water erosion run over the ground, form terraces, rock
+layers, canyons and coasts, press roads and river beds with an even slope into the ground, find the way water would take, and open
+holes. Changes can be limited to slopes, heights, a texture, ridges or hollows, kept in layers over the whole zone, and kept away
+from protected ground.
+
+It can fill a hollow with a lake or dig a basin for one, and dig rivers whose water always runs downhill and joins the lakes at
+its ends. Water never runs over a rim, and existing lakes and rivers can be listed, given another look or removed. Water is part of undo.
+
+It can plant forests, rocks and bushes by rules (slope, height, texture, groves, distance to water and roads), set fences, lamps
+and avenues along a line, tint objects as it places them, move, turn and scale objects together, set them down again after the ground was reshaped, and keep
+camps or ruins as named groups to place them elsewhere.
 
 For texturing the client can look at textures as pictures, read what lies on the ground, texture land by height and slope,
 lay textures from a grid, paint or erase with a brush or on an area (limited by slope and height, with irregular edges),
-swap one texture for another and tint the ground colour. It can copy a piece of ground with heights, textures, colour and objects,
+swap one texture for another, tint the ground colour and lay colours from a grid. It can copy a piece of ground with heights, textures, colour and objects,
 keep it while another map is opened, and place it there turned, mirrored or stretched. Clutter can be allowed or forbidden per area.
+
+Paint can follow the ground: hollows, ridges, the way water takes, the foot of slopes, and what erosion took away or left. Roads get
+worn edges, lakes and rivers a bed and shores, and one call shades the ground colour by its form. The client can also look up which
+clutter a texture grows and change it; that applies to every map with this texture and is not part of undo.
+
+To finish a map it can make a new one (which becomes a world of client and server by itself), create regions and sub regions with
+their own name and music and lay them on the ground, give a region or place its own sky that fades into the next or is mixed with another, place creatures
+in groups, and draw the minimap and the large map. Only laying regions is part of undo; new maps, names, music and creatures are
+written at once.
 
 Only programs on your own computer can connect, and web pages are refused. There is no password: while the server is on,
 every program you run can use it.
@@ -235,6 +266,9 @@ stops a Bezgelor it started itself. Setup help for Bezgelor (in German):
 | `Alt` + `1`..`9` | Pick a palette entry |
 | `Ctrl` / `Shift` while colour painting | Take the colour away / smooth |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Slice tool: copy / cut / paste ground |
+| Wheel, `Shift`+wheel, `Alt`+wheel, `R` | Piece in hand: turn, lift, resize, turn by 90° |
+| Click, `Enter` | Piece in hand: put it down to adjust, place it (double-click places at once) |
 | `Ctrl+S` | Save |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+Shift+O` | New map / open map / open file |
 | `W A S D`, `Q E`, right / middle drag | Move and turn the camera |

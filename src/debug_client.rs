@@ -77,8 +77,10 @@ pub fn choose_original() -> Option<(String, Option<PathBuf>)> {
     Some((text, Some(chosen).filter(|_| accepted)))
 }
 
-/// `<game>/Map/<map>` for an AREA that lies in a map folder.
+/// Where an AREA is saved: `<game>/Map/<map>` for one that lies in a map folder, and its own
+/// place for the working copy of a `.ParaT` tile.
 pub fn mods_folder(source: &Path) -> Option<PathBuf> {
+    if crate::parat::linked(source).is_some() { return source.parent().map(Path::to_path_buf); }
     let map = source.parent()?;
     if !map.parent()?.file_name()?.eq_ignore_ascii_case("Map") {
         return None;

@@ -68,7 +68,7 @@ fn holes_rain_foundation_heightmap_and_river_survive_saving() {
         [x, ground + 1.0, 356.0]
     }).collect();
     let mut water = crate::water_tool::WaterTool::default();
-    let wet = water.add_river(&path, &saved, &[], Arc::new(samples), 6.0).unwrap().expect("river cells");
+    let wet = water.add_river(&path, &saved, &[], Arc::new(samples), Arc::new(vec![6.0; 60])).unwrap().expect("river cells");
     let mut tiles: Vec<(std::path::PathBuf, Vec<u8>, String)> = vec![(path.clone(), saved.original.clone(), String::new())];
     let mut errors = Vec::new();
     water.add_to_tiles(&mut tiles, &mut errors);

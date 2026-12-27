@@ -80,6 +80,8 @@ pub struct NpcLayer {
     login: Option<Login>,
     /// `SERVER_CHOICES` when the data was read.
     server: usize,
+    /// `play::syncs` when the data was read.
+    syncs: usize,
 }
 
 impl Default for NpcLayer {
@@ -91,7 +93,7 @@ impl Default for NpcLayer {
             visible: std::env::var_os("PARAWORLD_NPCS").is_some(), selected: None, radius: 300.0, filter: String::new(), world: None,
             data: NpcData::default(), map: None, loading: None, error: None,
             spawned: HashMap::new(), chosen_at: None, focus: None, camera: Vec3::ZERO,
-            login: None, server: 0,
+            login: None, server: 0, syncs: 0,
         }
     }
 }
@@ -103,6 +105,11 @@ fn marker_color(kind: u32) -> egui::Color32 {
         5 | 8 => egui::Color32::from_rgb(255, 190, 70),
         _ => egui::Color32::from_rgb(220, 220, 220),
     }
+}
+
+/// How the model stands. A unit without a turn looks to -z, its model is built looking to +z.
+fn model_turn([yaw, pitch, roll]: [f32; 3]) -> Quat {
+    Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll) * Quat::from_rotation_y(std::f32::consts::PI)
 }
 
 impl NpcLayer {
@@ -208,12 +215,11 @@ impl NpcLayer {
     /// Move the shown model to where its data now says it is.
     fn follow(&mut self, id: u32, commands: &mut Commands) {
         let Some(npc) = self.data.npcs.iter().find(|n| n.id == id) else { return };
-        let [yaw, pitch, roll] = npc.rotation;
         if let Some(&entity) = self.spawned.get(&id)
             && let Ok(mut entity) = commands.get_entity(entity) {
             entity.insert(Transform {
                 translation: Vec3::from_array(npc.position),
-                rotation: Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll),
+                rotation: model_turn(npc.rotation),
                 scale: Vec3::splat(npc.scale),
             });
         }
@@ -239,12 +245,12 @@ impl NpcLayer {
             .ok_or_else(|| format!("No creature {creature} with a model"))?;
         let world = self.shown_world().ok_or("No world uses this map.")?;
         let spawn = npc_write::Spawn { world, creature, area, position: at.to_array(), yaw, level,
-            faction: kind.faction, display: kind.display };
+            faction: kind.faction, display: kind.display, outfit: kind.outfit, kind: kind.kind };
         let id = npc_write::place(&spawn)?;
-        let Kind { name, display, model, scale, faction, .. } = kind;
+        let Kind { name, display, model, scale, faction, kind, outfit, .. } = kind;
         self.data.npcs.push(Npc {
             id, creature, world, area, position: spawn.position,
-            rotation: [yaw, 0.0, 0.0], display, name, model, scale,
+            rotation: [yaw, 0.0, 0.0], display, name, model, scale, kind, outfit,
             factions: [faction, faction], level: Some(level),
             health: Some(level * 200), ..Npc::default()
         });
@@ -283,6 +289,8 @@ impl NpcLayer {
             || self.server != crate::debug_client::SERVER_CHOICES.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(false);
         }
+        // A new map is a world only after the sync that follows its making.
+        if self.error.is_some() && (crate::play::syncing() || self.syncs != crate::play::syncs()) { return Ok(false); }
         self.error.clone().map_or(Ok(true), Err)
     }
 
@@ -622,7 +630,8 @@ pub fn update_npcs(
     orbit: Res<crate::OrbitCamera>,
 ) {
     let layer = &mut *layer;
-    let map = streaming.active_map.as_ref().map(|m| m.name.clone());
+    // A .ParaT map is no world of the server, whatever its name.
+    let map = streaming.active_map.as_ref().filter(|_| streaming.own_map().is_none()).map(|m| m.name.clone());
     let show = layer.visible && map.is_some();
     // Another server: its NPCs are read before anything can be written there.
     let choices = crate::debug_client::SERVER_CHOICES.load(std::sync::atomic::Ordering::SeqCst);
@@ -642,6 +651,7 @@ pub fn update_npcs(
             Err(error) => layer.error = Some(error),
         }
     }
+    if layer.error.is_some() && !crate::play::syncing() && layer.syncs != crate::play::syncs() { layer.map = None; }
     if show && layer.loading.is_none() && layer.map != map
         && let Some(index) = client.index.as_deref().filter(|_| client.ready())
     {
@@ -651,6 +661,7 @@ pub fn update_npcs(
             let _ = sender.send(crate::npc_data::load(&name, &index));
         });
         layer.loading = Some(Mutex::new(receiver));
+        layer.syncs = crate::play::syncs();
         layer.map = map.clone();
         layer.data = NpcData::default();
         layer.editor.of = None;
@@ -689,10 +700,9 @@ pub fn update_npcs(
     });
     for (_, npc) in wanted {
         layer.spawned.entry(npc.id).or_insert_with(|| {
-            let [yaw, pitch, roll] = npc.rotation;
             let transform = Transform {
                 translation: Vec3::from_array(npc.position),
-                rotation: Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll),
+                rotation: model_turn(npc.rotation),
                 scale: Vec3::splat(npc.scale),
             };
             let mut entity = commands.spawn((transform, Visibility::Hidden, NpcModel,
@@ -703,5 +713,19 @@ pub fn update_npcs(
             }
             entity.id()
         });
+    }
+}
+
+#[cfg(test)]
+mod facing_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_looks_where_its_unit_looks() {
+        // The servers turn a unit towards (dx, dz) with atan2(-dx, -dz).
+        for way in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            let front = model_turn([(-way.x).atan2(-way.z), 0.0, 0.0]) * Vec3::Z;
+            assert!(front.distance(way) < 1e-5, "{way} {front}");
+        }
     }
 }

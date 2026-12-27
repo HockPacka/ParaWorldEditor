@@ -54,7 +54,10 @@ pub fn from_text(text: &str) -> Vec<Region> {
 
 /// `<map folder>.regions` in the mods folder of the map.
 pub fn file_for(tile: &Path) -> Option<PathBuf> {
-    let folder = crate::debug_client::mods_folder(tile)?;
+    let folder = match crate::parat::linked(tile) {
+        Some(parat) => crate::own_materials::map_folder(&parat)?,
+        None => crate::debug_client::mods_folder(tile)?,
+    };
     let map = folder.file_name()?.to_owned();
     Some(folder.join(map).with_extension("regions"))
 }

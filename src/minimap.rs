@@ -25,14 +25,14 @@ pub struct Baker<'a> {
 }
 
 /// A layer texture shrunk to about one texel per metre.
-struct Tiled {
+pub(crate) struct Tiled {
     side: usize,
     texels: Vec<Pixel>,
     metres: f32,
 }
 
 impl Tiled {
-    fn new(width: usize, height: usize, rgba: &[u8], metres: f32) -> Self {
+    pub(crate) fn new(width: usize, height: usize, rgba: &[u8], metres: f32) -> Self {
         let side = (metres.round().max(1.0) as usize).next_power_of_two().min(64);
         let mut sum = vec![[0.0f32; 4]; side * side];
         for y in 0..height {
@@ -48,7 +48,7 @@ impl Tiled {
         Self { side, texels, metres }
     }
 
-    fn at(&self, x: f32, z: f32) -> Pixel {
+    pub(crate) fn at(&self, x: f32, z: f32) -> Pixel {
         let step = |v: f32| ((v / self.metres).rem_euclid(1.0) * self.side as f32) as usize % self.side;
         self.texels[step(z) * self.side + step(x)]
     }
@@ -130,7 +130,7 @@ impl<'a> Baker<'a> {
 
 /// Bake the minimap, then let `tools/make_world_map.py` draw and register the
 /// world map from it.
-fn world_map(area_path: &str, index: Option<&AssetIndex>, zone: Option<u32>) -> Result<String, String> {
+pub(crate) fn world_map(area_path: &str, index: Option<&AssetIndex>, zone: Option<u32>) -> Result<String, String> {
     let map = Path::new(area_path).parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
         .ok_or("Open a tile first.")?;
     let index = index.ok_or("Open a tile first.")?;
@@ -143,7 +143,10 @@ fn world_map(area_path: &str, index: Option<&AssetIndex>, zone: Option<u32>) -> 
     }
     Baker::new(index)?.bake_folder(&game.join("Map").join(map))?;
     let run = std::process::Command::new("python").arg(tool).arg(map).arg(zone.to_string())
-        .env("PARAWORLD_GAME", &game).output().map_err(|e| format!("python: {e}"))?;
+        .env("PARAWORLD_GAME", &game)
+        // Tables neither the game folder nor the server has come from the client files.
+        .env("PARAWORLD_CLIENT_TABLES", index.resolve("DB/MapZone.tbl").and_then(|f| f.path.parent()).unwrap_or(Path::new("")))
+        .output().map_err(|e| format!("python: {e}"))?;
     if run.status.success() {
         Ok(format!("World map of {map} written into {}. Restart the game through PlayWildStar.bat.", game.display()))
     } else {

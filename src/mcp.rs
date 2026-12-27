@@ -50,6 +50,12 @@ pub struct Host {
     pub waiting: Vec<crate::mcp_tools::Waiting>,
     /// Ground copied by the client, by name.
     pub copies: crate::mcp_tools::ground::Copies,
+    pub arrived: crate::mcp_tools::originals::Arrived,
+    pub known: crate::mcp_tools::look::Known,
+    /// Ground the client protected, as 2 m points.
+    pub protected: std::collections::HashSet<(i32, i32)>,
+    /// Name for the undo step of a call that was answered later.
+    pub label: Option<&'static str>,
     /// What was called last, for the menu.
     pub last: String,
 }

@@ -2,16 +2,81 @@
 //! list like extra WorldLayer rows: the id is large, the "path" is a PNG inside the map folder.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use wildstar_formats::{tbl::{TerrainHeightBlend, WorldLayer}, tex::RgbaImage};
+use std::sync::atomic::{AtomicU64, Ordering};
+use serde::{Deserialize, Serialize};
+use wildstar_formats::{tbl::{ClutterAsset, TerrainHeightBlend, WorldClutter, WorldLayer}, tex::RgbaImage};
 
-#[derive(Clone)]
+/// Ids of plant sets, far above those of WorldClutter.
+const FIRST_SET: u32 = 0xC000_0000;
+/// How many plants a set and how many sets a material can have.
+pub const PLANTS: usize = 6;
+pub const SETS: usize = 4;
+
+/// A scene of the Godot project that grows on a material.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Plant {
+    pub asset: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
+    /// How often compared to the other plants of the set.
+    pub weight: f32,
+    pub min_scale: f32,
+    pub max_scale: f32,
+    /// Stands at a right angle to the ground instead of upright.
+    #[serde(default)]
+    pub align: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct PlantSet {
+    /// Tries per 32 m cell.
+    pub density: f32,
+    /// Steepest ground in degrees, 0 = any.
+    pub max_slope: f32,
+    pub plants: Vec<Plant>,
+}
+
+impl Default for PlantSet {
+    fn default() -> Self { Self { density: 512.0, max_slope: 45.0, plants: Vec::new() } }
+}
+
+#[derive(Clone, PartialEq)]
 struct Own {
     layer: WorldLayer,
     normal: Option<PathBuf>,
     /// A separate height map; without one the albedo's alpha is the height.
     height: Option<PathBuf>,
     settings: Settings,
+    sets: Vec<Option<PlantSet>>,
 }
+
+/// The plant sets of a material, always four.
+pub fn plant_sets(id: u32) -> Vec<Option<PlantSet>> {
+    let mut sets = MAP.lock().ok().and_then(|m| m.as_ref()?.1.iter().find(|o| o.settings.id == id).map(|o| o.sets.clone()))
+        .unwrap_or_default();
+    sets.resize(SETS, None);
+    sets
+}
+
+fn as_clutter(id: u32, name: &str, set: &PlantSet) -> WorldClutter {
+    let mut plants = set.plants.iter();
+    WorldClutter { id, name: name.to_owned(), density: set.density / 16.0, flags: 0, max_slope: set.max_slope,
+        assets: std::array::from_fn(|_| plants.next().map_or_else(ClutterAsset::default, |p| ClutterAsset {
+            path: p.asset.clone(), weight: p.weight, min_scale: p.min_scale, max_scale: p.max_scale,
+            rotation_min: 0.0, rotation_max: std::f32::consts::TAU, flags: if p.align { 2 } else { 0 }, emissive_glow: 0 })) }
+}
+
+/// The plant sets of the map in the form of the game's table; `layers` refer to them.
+pub fn clutter() -> Vec<WorldClutter> {
+    let map = MAP.lock().ok();
+    let Some((_, own)) = map.as_ref().and_then(|m| m.as_ref()) else { return Vec::new() };
+    own.iter().flat_map(|o| o.sets.iter().enumerate().filter_map(|(slot, set)|
+        Some(as_clutter(o.layer.clutter_ids[slot], &format!("{} {}", o.settings.name, slot + 1), set.as_ref()?)))).collect()
+}
+
+/// Counts changes of the materials.
+pub fn version() -> u64 { VERSION.load(Ordering::Relaxed) }
+static VERSION: AtomicU64 = AtomicU64::new(0);
 
 /// What can be changed about a material; `roughness` and `surface` are used by the game only.
 #[derive(Clone, PartialEq, Debug)]
@@ -43,7 +108,7 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 fn parse(lines: &str) -> Vec<Own> {
-    lines.lines().filter_map(|line| {
+    lines.lines().enumerate().filter_map(|(row, line)| {
         let part: Vec<&str> = line.split('\t').collect();
         if part.len() < 6 { return None; }
         let id: u32 = part[0].parse().ok()?;
@@ -58,8 +123,16 @@ fn parse(lines: &str) -> Vec<Own> {
             roughness: part.get(7).and_then(|v| v.parse().ok()).unwrap_or(0.8),
             surface: part.get(8).map_or_else(String::new, |s| s.to_string()),
         };
+        let mut sets: Vec<Option<PlantSet>> = part.get(11).and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
+        sets.resize(SETS, None);
+        // A place painted with an empty set grows the first one there is, as in the game.
+        let first = sets.iter().position(Option::is_some);
+        let set_id = |slot: usize| if sets[slot].is_some() { Some(slot) } else { first }
+            .map_or(0, |slot| FIRST_SET + (row * SETS + slot) as u32);
+        let clutter_ids = std::array::from_fn(set_id);
         Some(Own {
             settings,
+            sets,
             height: part.get(9).filter(|p| !p.is_empty()).map(PathBuf::from),
             normal: Some(PathBuf::from(part[2])).filter(|p| !p.as_os_str().is_empty()),
             layer: WorldLayer {
@@ -69,7 +142,7 @@ fn parse(lines: &str) -> Vec<Own> {
                 meters_per_tile: if metres > 0.001 { metres } else { 4.0 },
                 projection: Default::default(),
                 height_blend: Some(TerrainHeightBlend { scale: number(4, 1.0), offset: number(5, 0.0) }),
-                clutter_ids: [0; 4],
+                clutter_ids,
                 material_type: 0,
             },
         })
@@ -83,7 +156,13 @@ pub fn set(folder: Option<&Path>) -> Result<(), String> {
             parse(&crate::parat::run(&["materials".as_ref(), folder.as_os_str()])?))),
         None => None,
     };
-    *MAP.lock().map_err(|_| "materials are locked")? = next;
+    let mut map = MAP.lock().map_err(|_| "materials are locked")?;
+    if *map != next {
+        *map = next;
+        drop(map);
+        VERSION.fetch_add(1, Ordering::Relaxed);
+        crate::clutter_native::renew();
+    }
     Ok(())
 }
 
@@ -153,5 +232,19 @@ mod tests {
         assert_eq!(&load_colour(&path, 4).unwrap().rgba[..4], &[10, 20, 30, 255]);
         assert_eq!(&load_normal(&path, 4).unwrap().rgba[..4], &[200, 128, 255, 128]);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn plant_sets_become_clutter() {
+        let sets = r#"[null,{"density":320,"max_slope":30,"plants":[{"asset":"res://Grass.tscn","weight":2,"min_scale":0.5,"max_scale":1.5,"align":true}]}]"#;
+        let own = parse(&format!("5\ta.png\t\t4\t1\t0\tgrass\t0.8\t\t\t\t{sets}\n"));
+        // Empty sets fall back to the one there is.
+        let id = FIRST_SET + 1;
+        assert_eq!(own[0].layer.clutter_ids, [id; 4]);
+        let clutter = as_clutter(id, "grass", own[0].sets[1].as_ref().unwrap());
+        assert_eq!((clutter.density, clutter.max_slope), (20.0, 30.0));
+        let plant = &clutter.assets[0];
+        assert_eq!((plant.path.as_str(), plant.max_scale, plant.flags), ("res://Grass.tscn", 1.5, 2));
+        assert!(clutter.assets[1].path.is_empty());
     }
 }

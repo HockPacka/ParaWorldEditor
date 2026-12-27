@@ -11,15 +11,18 @@ use bevy_egui::egui;
 use wildstar_formats::area::AreaProp;
 
 use crate::prop_tint::PropTint;
+use crate::kit_line::{self, LineTool};
+use crate::kit_links::{self, Joint, Part};
+use crate::prop_snap::{Level, Snap};
 use crate::props::{AtmosphericCard, PendingPropModel, PropMarker};
 
 /// Gizmo arm length as a share of the distance to the camera.
-const GIZMO_SIZE: f32 = 0.12;
+pub const GIZMO_SIZE: f32 = 0.12;
 /// Screen distance (egui points) at which a handle reacts.
 const GRAB: f32 = 8.0;
 /// Marker index of the placement preview, which is not a record.
 const GHOST: usize = usize::MAX;
-const NEUTRAL_TINT: u32 = 0xFF7F_7F7F;
+pub const NEUTRAL_TINT: u32 = 0xFF7F_7F7F;
 use crate::zone_props::TEMPORARY_ID;
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 const AXIS_COLORS: [egui::Color32; 3] = [
@@ -36,8 +39,11 @@ pub enum Mode {
     Move,
     Rotate,
     Scale,
+    /// Rotate about the upright axis only, for ground.
+    Turn,
 }
 impl Mode {
+    fn rings(self) -> std::ops::Range<usize> { if self == Mode::Turn { 1..2 } else { 0..3 } }
     pub const ALL: [(Mode, &'static str); 4] = [
         (Mode::Select, "Select (F1)"),
         (Mode::Move, "Move (F2)"),
@@ -194,6 +200,8 @@ struct Drag {
     /// Axis parameter or first hit point, depending on the handle.
     along: f32,
     hit: Vec3,
+    /// Directions of the handles, fixed for the whole drag.
+    axes: [Vec3; 3],
 }
 
 /// Work the side panel asks the viewport to do.
@@ -210,7 +218,15 @@ pub enum Request {
     Duplicate,
     /// Stand it on the ground, leaning with the slope if wanted.
     Ground { lean: bool },
+    /// Lay the snapping grid through the selection, or take its steps from it.
+    GridAlign,
+    GridSize,
+    GridGap,
+    /// Draw the model in hand or the selected one as a line, or stop that.
+    Line,
 }
+
+type Pieces = (Vec<Entity>, Vec<String>);
 
 #[derive(Resource)]
 pub struct PropEdit {
@@ -221,11 +237,19 @@ pub struct PropEdit {
     pub as_group: bool,
     /// Turn asked for by the mouse wheel, radians.
     pub spin: f32,
+    /// Part of a turn step the wheel has gone so far.
+    spin_rest: f32,
     /// Frames for which wheel turns still count as the same change.
     spin_hold: u8,
     /// Where the selection rectangle started.
     frame_from: Option<egui::Pos2>,
     pub mode: Mode,
+    pub snap: Snap,
+    pub kits: kit_links::Kits,
+    pub palette: crate::kit_palette::Palette,
+    pub line: LineTool,
+    /// Previews of the line, and their models.
+    line_pieces: Pieces,
     /// Dragging the centre keeps the height above the terrain.
     pub stick_to_ground: bool,
     /// Objects keep their height above the ground when the terrain is reshaped.
@@ -254,6 +278,8 @@ pub struct PropEdit {
     /// Previews of the objects of a set being placed.
     set_ghosts: Vec<Entity>,
     set_ghost_key: String,
+    /// Previews of the objects of a piece of ground in hand, and their models.
+    pieces: Pieces,
     /// Alt+drag in the view: where it started and the scale then.
     ghost_scale: Option<(egui::Pos2, f32)>,
     pub sets: crate::prop_sets::PropSets,
@@ -264,15 +290,43 @@ pub struct PropEdit {
 impl Default for PropEdit {
     fn default() -> Self {
         Self {
-            selected: None, mode: Mode::Move, stick_to_ground: true, locked: false, follow_terrain: false, followed: BTreeSet::new(), request: None,
-            others: BTreeSet::new(), as_group: false, spin: 0.0, spin_hold: 0, frame_from: None,
+            selected: None, mode: Mode::Move, snap: Snap::default(), kits: Default::default(), palette: Default::default(), line: Default::default(), line_pieces: Default::default(), stick_to_ground: true, locked: false, follow_terrain: false, followed: BTreeSet::new(), request: None,
+            others: BTreeSet::new(), as_group: false, spin: 0.0, spin_rest: 0.0, spin_hold: 0, frame_from: None,
             drag: None, open: Vec::new(), pushes: 0, undo: Vec::new(), redo: Vec::new(), key: None,
             placement: Placement::default(), scatter: Scatter::default(), copied_pose: None, adjust: Adjust::default(), removed: BTreeSet::new(), ghost: None, set_ghosts: Vec::new(),
-            set_ghost_key: String::new(), ghost_scale: None, sets: Default::default(), created: 0,
+            pieces: Default::default(), set_ghost_key: String::new(), ghost_scale: None, sets: Default::default(), created: 0,
         }
     }
 }
 impl PropEdit {
+    /// Snapping as it counts this frame: Ctrl gives the opposite of the setting.
+    fn snapping(&self, invert: bool) -> Snap {
+        Snap { on: self.snap.on != invert, parts: self.snap.parts && !invert, ..self.snap.clone() }
+    }
+    /// Learn the connections and look up the pieces when something needs them.
+    pub fn prepare_kits(&mut self, client: &crate::client_data::ClientFiles) {
+        if self.snap.parts || self.line.on || self.palette.open { self.kits.tick(client); }
+        if self.line.on && let Some(model) = self.placement.model.as_deref()
+            && (client.index.is_some() || crate::godot_project::is_scene(model)) {
+            self.line.prepare(client.index.as_deref(), self.kits.links(), self.kits.version(), model);
+        }
+    }
+    fn lines(&self) -> bool { self.line.on && self.placement.model.is_some() && self.placement.set.is_none() }
+    /// A line has been begun.
+    pub fn drawing_line(&self) -> bool { self.lines() && !self.line.points.is_empty() }
+    /// Turn what is being placed, or the selection, by the turn key.
+    pub fn turn_key(&mut self) {
+        let turn = if self.lines() { 90.0 } else { self.snap.key_turn() };
+        if self.placement.model.is_some() {
+            self.placement.yaw = (self.placement.yaw + turn).rem_euclid(360.0);
+        } else if self.selected.is_some() {
+            self.spin += turn.to_radians();
+        }
+    }
+    /// Mouse wheel degrees; with turn steps one notch is about one step.
+    pub fn wheel_turn(&self, degrees: f32) -> f32 {
+        if self.snap.on && self.snap.angle > 1e-3 { degrees * self.snap.angle / 15.0 } else { degrees }
+    }
     pub fn changes(&self) -> usize { self.undo.len() }
     pub fn is_removed(&self, index: usize) -> bool { self.removed.contains(&index) }
     pub fn start_placing(&mut self, model: String) {
@@ -335,7 +389,7 @@ impl View<'_> {
         self.camera.viewport_to_world(self.camera_transform,
             Vec2::new(pointer.x, pointer.y) / self.scale).ok()
     }
-    fn screen(&self, world: Vec3) -> Option<egui::Pos2> {
+    pub fn screen(&self, world: Vec3) -> Option<egui::Pos2> {
         let p = self.camera.world_to_viewport(self.camera_transform, world).ok()? * self.scale;
         Some(egui::pos2(p.x, p.y))
     }
@@ -352,6 +406,8 @@ pub struct Mouse {
     pub over: bool,
     pub alt: bool,
     pub shift: bool,
+    /// Snap although it is off, or not although it is on.
+    pub ctrl: bool,
 }
 
 #[derive(SystemParam)]
@@ -364,16 +420,41 @@ pub struct PropScene<'w, 's> {
     meshes: Res<'w, Assets<Mesh>>,
 }
 
+/// A part of the same model stands there already, or nearly so. One turned
+/// another way may belong there: some supports stand back to back, and the
+/// pieces of a round often share their middle.
+fn name_of(props: &[AreaProp], index: usize) -> &str {
+    props.iter().find(|p| p.index == index).and_then(|p| p.model_path.as_deref()).unwrap_or_default()
+}
+
+fn occupied(parts: &[Part], model: &str, to: Pose, size: Option<(Vec3, Vec3)>) -> bool {
+    let near = size.map_or(0.3, |(a, b)| ((b - a).max_element() * to.scale * 0.2).max(0.3));
+    let scene = crate::godot_project::is_scene(model);
+    parts.iter().any(|p| {
+        let far = p.pose.position.distance_squared(to.position);
+        let turned = p.pose.rotation.angle_between(to.rotation);
+        p.model == model && far < near * near
+            && if far < 0.09 { !scene || turned < 0.1 } else { turned < std::f32::consts::PI * 0.75 }
+    })
+}
+
 impl PropScene<'_, '_> {
     /// Forget everything when another area (or none) is loaded.
     pub fn sync(&mut self, key: Option<(Option<Entity>, u64)>) {
         if self.edit.key != key {
             self.hide_ghost();
+            self.show_pieces(&[]);
             let (mode, stick, follow) = (self.edit.mode, self.edit.stick_to_ground, self.edit.follow_terrain);
             let mut scatter = std::mem::take(&mut self.edit.scatter);
             scatter.stroke.clear();
             let sets = std::mem::take(&mut self.edit.sets);
-            *self.edit = PropEdit { mode, stick_to_ground: stick, follow_terrain: follow, scatter, sets, key, ..default() };
+            let snap = self.edit.snap.clone();
+            let kits = std::mem::take(&mut self.edit.kits);
+            let palette = std::mem::take(&mut self.edit.palette);
+            let mut line = std::mem::take(&mut self.edit.line);
+            line.clear();
+            line.on = false;
+            *self.edit = PropEdit { mode, stick_to_ground: stick, follow_terrain: follow, scatter, sets, snap, kits, palette, line, key, ..default() };
         }
     }
 
@@ -579,6 +660,18 @@ impl PropScene<'_, '_> {
         let xs: Vec<f32> = props.iter().filter(|p| roots.contains(&p.index)).map(|p| p.position_xyz[0]).collect();
         let spread = xs.iter().fold(f32::MIN, |a, &x| a.max(x)) - xs.iter().fold(f32::MAX, |a, &x| a.min(x));
         let width = spread + self.bounds(first).map_or(2.0, |b| b[0].distance(b[1]).clamp(1.0, 30.0));
+        // A single part goes on as its kit does.
+        let joined = (self.edit.snap.parts && roots.len() == 1).then(|| self.next_joint(first)).flatten()
+            .zip(self.selected_pose(props));
+        let shift = if self.edit.snap.on {
+            // Beside it along the grid, by whole steps.
+            let axis = self.edit.snap.axes()[0];
+            let ends: Vec<f32> = roots.iter().flat_map(|&root| self.bounds(root).into_iter().flatten())
+                .map(|c| c.dot(axis)).collect();
+            self.edit.snap.beside(ends.iter().fold(f32::MIN, |a, &x| a.max(x)) - ends.iter().fold(f32::MAX, |a, &x| a.min(x)))
+        } else {
+            Vec3::X * width
+        };
         let originals: Vec<AreaProp> = props.iter().filter(|p| group.contains(&p.index)).cloned().collect();
         let ids: Vec<(u32, u32)> = originals.iter().map(|p| {
             self.edit.created += 1;
@@ -596,7 +689,12 @@ impl PropScene<'_, '_> {
             let parent = renamed(prop.parent_id());
             set_links(&mut prop.raw_record, id.1, parent);
             prop.index = next;
-            prop.position_xyz[0] += width;
+            if let Some((to, from)) = joined {
+                let pose = Pose::of(&prop).follow(from, to);
+                (prop.position_xyz, prop.rotation_xyzw) = (pose.position.to_array(), pose.rotation.to_array());
+            } else {
+                prop.position_xyz = (Vec3::from_array(prop.position_xyz) + shift).to_array();
+            }
             added.push(next);
             next += 1;
             self.add(props, prop, entities);
@@ -614,26 +712,17 @@ impl PropScene<'_, '_> {
     }
 
     /// Where the objects of the set going down at `at` end up, as (model, pose).
-    fn set_poses(&self, at: Vec3, ground: &dyn Fn(Vec2) -> Option<f32>) -> Vec<(String, Pose)> {
+    fn set_poses(&self, at: Vec3, snap: &Snap, ground: &dyn Fn(Vec2) -> Option<f32>) -> Vec<(String, Pose)> {
         let Some(set) = self.edit.placement.set.as_ref() else { return Vec::new() };
-        let turn = Quat::from_rotation_y(self.edit.placement.turn());
-        let size = self.edit.placement.scale;
-        set.items.iter().map(|item| {
-            let spot = turn * Vec3::new(item.offset.x, 0.0, item.offset.y) * size;
-            let (x, z) = (at.x + spot.x, at.z + spot.z);
-            let base = ground(Vec2::new(x, z)).unwrap_or(at.y);
-            (item.model.clone(), Pose {
-                position: Vec3::new(x, base + item.lift * size, z),
-                rotation: (turn * item.rotation).normalize(),
-                scale: (item.scale * size).clamp(0.05, 100.0),
-            })
-        }).collect()
+        let mut turn = Quat::from_rotation_y(self.edit.placement.turn());
+        if snap.on { turn = snap.upright(turn); }
+        set.poses(at, turn, self.edit.placement.scale, ground)
     }
 
     /// Put the whole set down as one undo step.
-    fn place_set(&mut self, props: &mut Vec<AreaProp>, at: Vec3, ground: &dyn Fn(Vec2) -> Option<f32>,
+    fn place_set(&mut self, props: &mut Vec<AreaProp>, at: Vec3, snap: &Snap, ground: &dyn Fn(Vec2) -> Option<f32>,
                  entities: &mut Vec<Entity>) -> Option<usize> {
-        let poses = self.set_poses(at, ground);
+        let poses = self.set_poses(at, snap, ground);
         if poses.is_empty() { return None; }
         let added: Vec<usize> = poses.iter()
             .map(|(model, pose)| self.place_one(props, model, *pose, entities)).collect();
@@ -645,29 +734,54 @@ impl PropScene<'_, '_> {
 
     /// Put down models at given places as one undo step.
     pub fn place_all(&mut self, props: &mut Vec<AreaProp>, poses: &[(String, Pose)], entities: &mut Vec<Entity>) -> Vec<usize> {
-        let added: Vec<usize> = poses.iter().map(|(model, pose)| self.place_one(props, model, *pose, entities)).collect();
+        self.place_tinted(props, poses, &[], entities)
+    }
+
+    /// The same with a colour (ARGB) for each; those without one stay neutral.
+    pub fn place_tinted(&mut self, props: &mut Vec<AreaProp>, poses: &[(String, Pose)], tints: &[u32], entities: &mut Vec<Entity>) -> Vec<usize> {
+        // Looked up once for each model, as hundreds can go down at once.
+        let mut templates: Vec<(&str, [u8; 104])> = Vec::new();
+        let first = props.iter().map(|p| p.index).max().map_or(0, |i| i + 1);
+        let tint = |n: usize| tints.get(n).copied().unwrap_or(NEUTRAL_TINT);
+        let added: Vec<usize> = (first..).zip(poses).map(|(index, (model, pose))| {
+            let record = templates.iter().find(|t| t.0 == model).map(|t| t.1).unwrap_or_else(|| {
+                let record = template(props, model);
+                templates.push((model, record));
+                record
+            });
+            self.place_record(props, model, record, index, *pose, tint(index - first), entities)
+        }).collect();
         self.record(Change::Added(added.clone()));
         added
     }
 
+    /// Move objects with all that hangs on them as one undo step. Returns how many moved.
+    pub fn move_all(&mut self, props: &mut [AreaProp], moves: &[(usize, Pose)]) -> usize {
+        self.commit(props);
+        for &(root, to) in moves { self.stage(props, root, to); }
+        self.commit(props);
+        moves.len()
+    }
+
     /// Append one new record for `model` and its entity.
     fn place_one(&mut self, props: &mut Vec<AreaProp>, model: &str, pose: Pose, entities: &mut Vec<Entity>) -> usize {
-        let model = model.to_string();
-        self.edit.created += 1;
         let index = props.iter().map(|p| p.index).max().map_or(0, |i| i + 1);
-        // Unknown record fields are taken from a record of the same model.
-        let mut raw_record = props.iter()
-            .find(|p| p.model_path.as_deref().is_some_and(|m| same_model(m, &model)))
-            .map_or_else(|| default_record(&model), |p| p.raw_record);
+        let record = template(props, model);
+        self.place_record(props, model, record, index, pose, NEUTRAL_TINT, entities)
+    }
+
+    fn place_record(&mut self, props: &mut Vec<AreaProp>, model: &str, mut raw_record: [u8; 104], index: usize, pose: Pose, tint: u32,
+                    entities: &mut Vec<Entity>) -> usize {
+        self.edit.created += 1;
         set_links(&mut raw_record, TEMPORARY_ID + self.edit.created, 0);
         // The data block of the template belongs to that prop.
         raw_record[20..28].fill(0);
         // Client files spell paths with backslashes.
-        let model = model.replace('/', "\\");
+        let model = if crate::godot_project::is_scene(model) { model.to_owned() } else { model.replace('/', "\\") };
         let prop = AreaProp {
             index, model_path: Some(model), scale: pose.scale,
             rotation_xyzw: pose.rotation.to_array(), position_xyz: pose.position.to_array(),
-            tint: NEUTRAL_TINT, name_offset: 0, raw_record, extra: Vec::new(),
+            tint, name_offset: 0, raw_record, extra: Vec::new(),
         };
         self.add(props, prop, entities);
         index
@@ -733,6 +847,7 @@ impl PropScene<'_, '_> {
     }
 
     pub fn hide_ghost(&mut self) {
+        self.show_line(&[]);
         for entity in std::mem::take(&mut self.edit.set_ghosts) {
             if let Ok(mut entity) = self.commands.get_entity(entity) {
                 entity.despawn();
@@ -744,6 +859,143 @@ impl PropScene<'_, '_> {
                 entity.despawn();
             }
         }
+    }
+
+    /// Keep previews of these models at their places; an empty list takes them away.
+    pub fn show_pieces(&mut self, list: &[(String, Pose)]) {
+        let kept = std::mem::take(&mut self.edit.pieces);
+        self.edit.pieces = self.show(kept, list);
+    }
+
+    fn show_line(&mut self, list: &[(String, Pose)]) {
+        let kept = std::mem::take(&mut self.edit.line_pieces);
+        self.edit.line_pieces = self.show(kept, list);
+    }
+
+    /// Bring the previews in line with `list`; those of the same model are moved.
+    fn show(&mut self, (mut entities, mut models): Pieces, list: &[(String, Pose)]) -> Pieces {
+        for entity in entities.drain(list.len().min(entities.len())..) {
+            if let Ok(mut entity) = self.commands.get_entity(entity) { entity.try_despawn(); }
+        }
+        models.truncate(list.len());
+        for (i, (model, pose)) in list.iter().enumerate() {
+            if models.get(i) != Some(model) {
+                let new = self.spawn(GHOST, Some(model.clone()), *pose, NEUTRAL_TINT);
+                if i < entities.len() {
+                    if let Ok(mut old) = self.commands.get_entity(entities[i]) { old.try_despawn(); }
+                    (entities[i], models[i]) = (new, model.clone());
+                } else {
+                    entities.push(new);
+                    models.push(model.clone());
+                }
+                continue;
+            }
+            let Ok((_, _, mut transform, mut visibility, _, _, pending)) = self.roots.get_mut(entities[i]) else { continue };
+            let new = Transform { translation: pose.position, rotation: pose.rotation, scale: Vec3::splat(pose.scale.clamp(0.05, 100.0)) };
+            if *transform != new { *transform = new; }
+            if !pending && *visibility != Visibility::Inherited { *visibility = Visibility::Inherited; }
+        }
+        (entities, models)
+    }
+
+    /// The free end of a part of `model` near `at`, where a line can go on.
+    fn line_end(&self, model: &str, run: &kit_line::Run, scale: f32, at: Vec3) -> Option<Vec3> {
+        let reach = (run.step * scale * 0.25).clamp(0.5, 4.0);
+        let model = kit_links::key(model);
+        self.parts_near(at, &[]).iter().filter(|p| p.model == model && (p.pose.scale / scale - 1.0).abs() < 0.02)
+            .flat_map(|p| run.ends(p.pose))
+            .map(|end| (Vec2::new(end.x - at.x, end.z - at.z).length(), end))
+            .filter(|e| e.0 < reach).min_by(|a, b| a.0.total_cmp(&b.0)).map(|e| e.1)
+    }
+
+    /// One frame of drawing the model in hand from point to point.
+    fn draw_line(&mut self, props: &mut Vec<AreaProp>, entities: &mut Vec<Entity>, view: &View, mouse: &Mouse, painter: &egui::Painter,
+                 aim: Option<Vec3>, snap: &Snap, ground: &dyn Fn(Vec2) -> Option<f32>) -> Option<String> {
+        let model = self.edit.placement.model.clone()?;
+        let finish = std::mem::take(&mut self.edit.line.finish);
+        let Some(plan) = self.edit.line.plan(self.edit.kits.links(), self.edit.placement.yaw, self.edit.placement.scale) else {
+            self.show_line(&[]);
+            return Some("This model cannot be drawn as a line".into());
+        };
+        let flat = |v: Vec3| Vec2::new(v.x, v.z);
+        let step = plan.run.step * plan.scale;
+        let points = self.edit.line.points.clone();
+        // The next point, and whether it is a place the line has to meet exactly.
+        let next = aim.map(|at| {
+            let near = |p: Vec3| flat(p).distance(flat(at)) < (step * 0.3).clamp(0.5, 4.0);
+            if let Some(&first) = points.first().filter(|&&p| points.len() > 2 && near(p)) { return (first, true); }
+            if !mouse.ctrl && let Some(end) = self.line_end(&model, &plan.run, plan.scale, at)
+                && points.last().is_none_or(|p| flat(*p).distance(flat(end)) > step * 0.5) { return (end, true); }
+            let Some(&from) = points.last() else { return (if snap.on { snap.place(at, ground) } else { at }, false) };
+            let before = points.len().checked_sub(2).map(|i| flat(from - points[i]));
+            let base = before.map_or(snap.turn.to_radians(), |d| (-d.y).atan2(d.x));
+            let to = if mouse.shift { kit_line::straighten(flat(from), flat(at), base, 45.0) }
+                else if snap.on { kit_line::straighten(flat(from), flat(at), snap.turn.to_radians(), snap.angle) }
+                else { flat(at) };
+            let to = plan.whole(flat(from), to, ground);
+            (Vec3::new(to.x, ground(to).unwrap_or(from.y), to.y), false)
+        });
+
+        // Clicks set points; a drag from the first one sets the second when it is let go.
+        let mut done = finish;
+        let let_go = !mouse.down && self.edit.line.pressed.take()
+            .is_some_and(|p| mouse.pointer.is_some_and(|q| q.distance(p) > 12.0));
+        if (mouse.pressed && !mouse.alt) || let_go {
+            if let Some((point, meets)) = next {
+                if points.is_empty() {
+                    self.edit.line.points.push(point);
+                    self.edit.line.joined = meets;
+                    self.edit.line.pressed = mouse.pointer;
+                } else if flat(point).distance(flat(points[points.len() - 1])) > 0.05 {
+                    self.edit.line.points.push(point);
+                    // Nothing goes on from a closed line or from a part that stands there.
+                    done |= meets || let_go;
+                    if done { self.edit.line.points.last_mut()?.y = point.y; }
+                } else {
+                    done = true;
+                }
+            }
+        }
+        let mut all = self.edit.line.points.clone();
+        let meets = next.is_some_and(|n| n.1);
+        if !done && let Some((point, _)) = next { all.push(point); }
+        let end_free = !(meets && all.last() == next.map(|n| n.0).as_ref());
+        if done {
+            let mut laid = plan.lay(&all, [!self.edit.line.joined, end_free], ground);
+            // A post may stand there from the line before.
+            laid.objects.retain(|(m, pose)| !props.iter().any(|p| !self.edit.removed.contains(&p.index)
+                && Vec3::from_array(p.position_xyz).distance_squared(pose.position) < 0.01
+                && p.model_path.as_deref().is_some_and(|have| same_model(have, m))));
+            self.show_line(&[]);
+            self.edit.line.clear();
+            if laid.objects.is_empty() { return Some("Nothing to place yet: set a second point".into()); }
+            let count = self.place_all(props, &laid.objects, entities).len();
+            return Some(format!("Line placed: {} part(s), {} object(s), {:.1} m. One Undo takes it back.", laid.parts, count, laid.length));
+        }
+        // Before the first click one part shows what will be repeated.
+        let sample;
+        let shown: &[Vec3] = if self.edit.line.points.is_empty() {
+            let Some(&from) = all.first() else { self.show_line(&[]); return None };
+            sample = [from, from + Vec3::X * step];
+            &sample
+        } else { &all };
+        let only = self.edit.line.points.is_empty();
+        let laid = plan.lay(shown, if only { [false; 2] } else { [!self.edit.line.joined, end_free] }, ground);
+        self.show_line(&laid.objects);
+        let color = egui::Color32::from_rgb(110, 240, 120);
+        let on_screen: Vec<Option<egui::Pos2>> = all.iter().map(|p| view.screen(*p)).collect();
+        for pair in on_screen.windows(2) {
+            if let [Some(a), Some(b)] = pair[..] { painter.line_segment([a, b], egui::Stroke::new(1.5, color)); }
+        }
+        for (i, at) in on_screen.iter().enumerate() {
+            let Some(at) = at else { continue };
+            if meets && i + 1 == all.len() { painter.circle_stroke(*at, 8.0, egui::Stroke::new(2.0, color)); }
+            painter.circle_filled(*at, 3.5, color);
+        }
+        // Nothing to say before the first click, so what was placed last stays readable.
+        if only && !meets { return None; }
+        Some(if only { "Click: go on from this part".into() }
+            else { format!("{} part(s), {:.1} m | click: next point | click again or Enter: done | Backspace: back | Esc: drop", laid.parts, laid.length) })
     }
 
     /// Keep the placement preview at `pose`, or hide it.
@@ -772,8 +1024,8 @@ impl PropScene<'_, '_> {
     }
 
     /// Keep a preview of every object of the set at its place, or hide them.
-    fn update_set_ghosts(&mut self, at: Option<Vec3>, ground: &dyn Fn(Vec2) -> Option<f32>) {
-        let poses = at.map(|at| self.set_poses(at, ground)).unwrap_or_default();
+    fn update_set_ghosts(&mut self, at: Option<Vec3>, snap: &Snap, ground: &dyn Fn(Vec2) -> Option<f32>) {
+        let poses = at.map(|at| self.set_poses(at, snap, ground)).unwrap_or_default();
         let key = self.edit.placement.set.as_ref()
             .map(|s| format!("{}\u{1}{}", s.name, s.items.len())).unwrap_or_default();
         if key != self.edit.set_ghost_key {
@@ -899,6 +1151,12 @@ impl PropScene<'_, '_> {
     /// Corners of the selected prop's bounds, turned with the prop.
     fn bounds(&self, index: usize) -> Option<[Vec3; 8]> {
         let (_, _, root, _, children, _, _) = self.roots.iter().find(|r| r.1.index == index && r.4.is_some())?;
+        let (low, high) = self.size(root, children)?;
+        Some(corners(low, high).map(|c| root.translation + root.rotation * (c * root.scale)))
+    }
+
+    /// The box of a model at size 1, in its own frame.
+    fn size(&self, root: &Transform, children: Option<&Children>) -> Option<(Vec3, Vec3)> {
         let to_root = root.compute_affine().inverse();
         let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
         for child in children.into_iter().flatten() {
@@ -909,10 +1167,62 @@ impl PropScene<'_, '_> {
                 high = high.max(local);
             }
         }
-        if low.x > high.x {
-            return None;
-        }
-        Some(corners(low, high).map(|c| root.translation + root.rotation * (c * root.scale)))
+        (low.x <= high.x).then_some((low, high))
+    }
+
+    /// The parts of kits around `at`, without those in `skip`.
+    fn parts_near(&self, at: Vec3, skip: &[usize]) -> Vec<Part> {
+        self.roots.iter().filter(|r| !r.5 && r.1.index != GHOST && *r.3 != Visibility::Hidden
+            && r.2.translation.distance_squared(at) < 90.0 * 90.0
+            && !skip.contains(&r.1.index) && !self.edit.removed.contains(&r.1.index))
+            .filter_map(|(_, marker, root, _, children, ..)| {
+                let model = kit_links::key(marker.model_path.as_deref()?);
+                kit_links::joins(&model).then(|| Part { index: marker.index, model, size: self.size(root, children),
+                    pose: Pose { position: root.translation, rotation: root.rotation, scale: root.scale.x } })
+            }).collect()
+    }
+
+    /// Where the part `me` (or the preview) of `model` joins one of those around
+    /// `at`. `fixed` keeps its size and prefers the way it is turned; otherwise it
+    /// takes the size of its neighbour and stands `yaw` radians turned against it.
+    fn joint(&self, me: usize, model: &str, at: Vec3, fixed: Option<Pose>, yaw: f32, skip: &[usize]) -> Option<Joint> {
+        let model = kit_links::key(model);
+        if !kit_links::joins(&model) { return None; }
+        let size = self.roots.iter().find(|r| r.1.index == me && r.4.is_some()).and_then(|r| self.size(r.2, r.4));
+        let parts = self.parts_near(at, skip);
+        let scale = fixed.map_or(self.edit.placement.scale, |f| f.scale);
+        let reach = size.map_or(4.0, |(a, b)| ((b.x - a.x).max(b.z - a.z) * scale * 0.4).clamp(1.5, 12.0));
+        let free = |j: &Joint| !occupied(&parts, &model, j.pose, size);
+        let turn = |j: &Joint| fixed.map_or_else(|| j.base * Quat::from_rotation_y(yaw), |f| f.rotation);
+        let learned = parts.iter().filter(|p| fixed.is_none_or(|f| (p.pose.scale / f.scale - 1.0).abs() < 0.05))
+            .flat_map(|p| kit_links::learned(self.edit.kits.links(), p, &model)).filter(free);
+        kit_links::choose(learned, at, turn, reach).or_else(|| {
+            let size = size?;
+            let sides = parts.iter().filter(|p| p.pose.position.distance(at) < 60.0).flat_map(|p| {
+                let yaw = fixed.map_or(yaw, |f| (p.pose.rotation.inverse() * f.rotation).to_euler(EulerRot::YXZ).0);
+                kit_links::sides(p, size, scale, yaw)
+            }).filter(free);
+            kit_links::choose(sides, at, turn, reach)
+        })
+    }
+
+    /// Where the next copy of a part goes: on in its row, if there is one.
+    fn next_joint(&self, index: usize) -> Option<Pose> {
+        let at = self.roots.iter().find(|r| r.1.index == index)?.2.translation;
+        let parts = self.parts_near(at, &[]);
+        let part = parts.iter().find(|p| p.index == index)?;
+        let free = |j: &Joint| !occupied(&parts, &part.model, j.pose, part.size);
+        kit_links::onward(kit_links::learned(self.edit.kits.links(), part, &part.model).filter(free))
+            .or_else(|| kit_links::sides(part, part.size?, part.pose.scale, 0.0).into_iter().find(free)).map(|j| j.pose)
+    }
+
+    /// Show what a part joins, and say it.
+    fn show_joint(&self, joint: &Joint, props: &[AreaProp], painter: &egui::Painter, view: &View) -> String {
+        if let Some(b) = self.bounds(joint.to) { draw_box_in(painter, view, b, egui::Color32::from_rgb(110, 240, 120)); }
+        let name = props.iter().find(|p| p.index == joint.to).map_or("", short_name);
+        if joint.count > 0 { format!("Joined to {name}, seen {} times in {} maps", joint.count,
+            if crate::godot_project::is_scene(name_of(props, joint.to)) { "your" } else { "the original" }) }
+        else { format!("Side against side with {name}") }
     }
 
     /// One frame in the viewport: panel requests, mouse, and the gizmo drawing.
@@ -925,11 +1235,12 @@ impl PropScene<'_, '_> {
         orbit: &mut crate::OrbitCamera, keyboard_busy: bool,
     ) -> Option<String> {
         let mut status = None;
+        let snap = self.edit.snapping(mouse.ctrl);
         if self.edit.placement.model.is_none() && self.edit.placement.set.is_some() {
             self.edit.placement.set = None;
         }
         if self.edit.placement.set.is_none() && !self.edit.set_ghosts.is_empty() {
-            self.update_set_ghosts(None, ground);
+            self.update_set_ghosts(None, &snap, ground);
         }
         if std::mem::take(&mut self.edit.sets.save_requested) {
             status = Some(self.save_set(props, ground));
@@ -983,6 +1294,43 @@ impl PropScene<'_, '_> {
                     self.stage(props, root, pose);
                 }
             }
+            Some(Request::Line) => {
+                if self.edit.lines() {
+                    self.edit.line.on = false;
+                    self.edit.line.clear();
+                } else if let Some((model, scale)) = self.edit.placement.model.clone().filter(|_| self.edit.placement.set.is_none())
+                    .map(|m| (m, self.edit.placement.scale))
+                    .or_else(|| self.edit.selected.and_then(|i| props.iter().find(|p| p.index == i)).and_then(|p| Some((p.model_path.clone()?, p.scale)))) {
+                    self.commit(props);
+                    // As large as the selected one, so that the line can go on from it.
+                    self.edit.placement.scale = scale;
+                    self.edit.start_placing(model);
+                    self.edit.line.on = true;
+                    self.edit.line.clear();
+                } else {
+                    status = Some("Choose or select the part to draw first".into());
+                }
+            }
+            Some(Request::GridAlign) => {
+                if let Some(pose) = self.selected_pose(props) {
+                    self.edit.snap.align(pose);
+                    status = Some(format!("Grid turned {:.1}\u{b0}, through the selected object", self.edit.snap.turn));
+                }
+            }
+            Some(Request::GridSize) => {
+                if let Some(corners) = self.edit.selected.and_then(|i| self.bounds(i)) {
+                    self.edit.snap.fit_size(&corners);
+                    status = Some(self.edit.snap.steps());
+                }
+            }
+            Some(Request::GridGap) => {
+                let at: Vec<Vec3> = self.edit.chosen().iter()
+                    .filter_map(|i| props.iter().find(|p| p.index == *i)).map(|p| Pose::of(p).position).collect();
+                if let [a, b] = at[..] {
+                    self.edit.snap.fit_gap(a, b);
+                    status = Some(self.edit.snap.steps());
+                }
+            }
             Some(Request::Delete) => {
                 self.commit(props);
                 let group: Vec<usize> = self.roots(props).into_iter().flat_map(|root| members(props, root))
@@ -1008,11 +1356,24 @@ impl PropScene<'_, '_> {
 
         let spin = std::mem::take(&mut self.edit.spin);
         if spin != 0.0 && !self.edit.locked && let Some(mut pose) = self.selected_pose(props) {
-            pose.rotation = (Quat::from_rotation_y(spin) * pose.rotation).normalize();
-            self.change(props, pose, None);
+            let step = snap.angle.to_radians();
+            if snap.on && step > 1e-4 {
+                // Whole steps; the rest waits for the wheel to go on.
+                self.edit.spin_rest += spin;
+                let steps = (self.edit.spin_rest / step + spin.signum() * 0.1).trunc();
+                if steps != 0.0 {
+                    self.edit.spin_rest -= steps * step;
+                    pose.rotation = snap.upright(Quat::from_rotation_y(steps * step) * pose.rotation);
+                    self.change(props, pose, None);
+                }
+            } else {
+                pose.rotation = (Quat::from_rotation_y(spin) * pose.rotation).normalize();
+                self.change(props, pose, None);
+            }
             self.edit.spin_hold = 20;
         } else {
             self.edit.spin_hold = self.edit.spin_hold.saturating_sub(1);
+            if self.edit.spin_hold == 0 { self.edit.spin_rest = 0.0; }
         }
 
         let mut mouse = mouse;
@@ -1021,6 +1382,23 @@ impl PropScene<'_, '_> {
             let added = std::mem::take(&mut self.edit.scatter.stroke);
             status = Some(format!("Scattered {} prop(s)", added.len()));
             self.record(Change::Added(added));
+        }
+        let aim = |placing: bool| mouse.pointer.filter(|_| placing && mouse.over)
+            .and_then(|p| view.ray(p)).and_then(|ray| {
+                if !snap.on || snap.level != Level::Grid { return terrain_hit(ray); }
+                // Aim at the grid itself, which may lie above or below the ground.
+                plane_hit(ray, snap.origin, Vec3::Y).filter(|hit| hit.distance(ray.origin) < 3000.0)
+                    .filter(|at| ground(Vec2::new(at.x, at.z)).is_some())
+            });
+        if self.edit.lines() {
+            self.update_ghost(None);
+            return self.draw_line(props, entities, view, &mouse, painter, aim(true), &snap, ground).or(status);
+        }
+        self.show_line(&[]);
+        self.edit.line.finish = false;
+        if self.edit.placement.model.is_none() && self.edit.line.on {
+            self.edit.line.on = false;
+            self.edit.line.clear();
         }
         if self.edit.scatter.enabled && self.edit.placement.model.is_some() {
             self.update_ghost(None);
@@ -1060,15 +1438,25 @@ impl PropScene<'_, '_> {
                 None => self.edit.ghost_scale = None,
             }
         }
-        let hit = mouse.pointer.filter(|_| placing && mouse.over)
-            .and_then(|p| view.ray(p)).and_then(terrain_hit);
-        let spot = hit.map(|hit| self.edit.placement.pose(hit, slope_normal(ground, hit)));
+        let aim = aim(placing);
+        let hit = aim.map(|hit| if snap.on { snap.place(hit, ground) } else { hit });
+        let joint = aim.filter(|_| snap.parts && self.edit.placement.set.is_none())
+            .zip(self.edit.placement.model.clone())
+            .and_then(|(at, model)| self.joint(GHOST, &model, at, None, self.edit.placement.yaw.to_radians(), &[]));
+        let spot = hit.map(|hit| {
+            if let Some(joint) = joint { return joint.pose; }
+            let mut pose = self.edit.placement.pose(hit, slope_normal(ground, hit));
+            if snap.on { pose.rotation = snap.upright(pose.rotation); }
+            pose
+        });
+        if let Some(joint) = &joint { status = Some(self.show_joint(joint, props, painter, view)); }
+        if let Some(hit) = hit.filter(|_| joint.is_none()) { snap.draw(painter, view, hit); }
         if self.edit.placement.set.is_some() {
             self.update_ghost(None);
-            self.update_set_ghosts(hit, ground);
+            self.update_set_ghosts(hit, &snap, ground);
             if let Some(hit) = hit {
                 if mouse.pressed && !mouse.alt {
-                    if let Some(count) = self.place_set(props, hit, ground, entities) {
+                    if let Some(count) = self.place_set(props, hit, &snap, ground, entities) {
                         status = Some(format!("Placed a set of {count} object(s) at {:.1} / {:.1}", hit.x, hit.z));
                     }
                 }
@@ -1093,7 +1481,7 @@ impl PropScene<'_, '_> {
         }
         let gizmo = self.selected_pose(props).map(|pose| (pose, view.arm(pose.position)));
         let hovered = mouse.pointer.zip(gizmo).filter(|_| !self.edit.locked)
-            .and_then(|(p, (pose, arm))| handle_at(view, self.edit.mode, pose.position, arm, p));
+            .and_then(|(p, (pose, arm))| handle_at(view, self.edit.mode, pose.position, arm, &snap.axes(), p));
 
         if !mouse.down {
             // Alt-click without dragging takes the model for placing.
@@ -1108,7 +1496,7 @@ impl PropScene<'_, '_> {
         if let Some(pointer) = mouse.pointer {
             if mouse.pressed {
                 if !mouse.shift && !mouse.alt && let (Some(handle), Some((pose, _))) = (hovered, gizmo) {
-                    self.edit.drag = Some(start_drag(view, handle, pose, pointer));
+                    self.edit.drag = Some(start_drag(view, handle, pose, snap.axes(), pointer));
                 } else if let Some(ray) = view.ray(pointer).filter(|_| mouse.over) {
                     self.commit(props);
                     let terrain = terrain_hit(ray).map(|h| h.distance(ray.origin));
@@ -1128,7 +1516,7 @@ impl PropScene<'_, '_> {
                                 self.edit.select_only(Some(index));
                             }
                             if let Some(pose) = self.selected_pose(props).filter(|_| !self.edit.locked) {
-                                self.edit.drag = Some(start_drag(view, Handle::Stretch, pose, pointer));
+                                self.edit.drag = Some(start_drag(view, Handle::Stretch, pose, snap.axes(), pointer));
                             }
                         }
                         Some(index) => self.edit.select_only(Some(index)),
@@ -1148,8 +1536,18 @@ impl PropScene<'_, '_> {
                     });
                 }
             } else if let Some(drag) = self.edit.drag.filter(|d| pointer.distance(d.pointer) > 0.5) {
-                if let Some(pose) = drag_pose(view, drag, pointer, ground, self.edit.stick_to_ground) {
-                    let follow = self.edit.stick_to_ground && drag.handle == Handle::Ground;
+                let joint = if snap.parts && drag.handle == Handle::Ground && let [index] = self.roots(props)[..] {
+                    // Where the mouse alone would put it.
+                    drag_pose(view, drag, pointer, ground, self.edit.stick_to_ground, &Snap::default()).and_then(|free| {
+                        let model = props.iter().find(|p| p.index == index)?.model_path.clone()?;
+                        self.joint(index, &model, free.position, Some(drag.start), 0.0, &members(props, index))
+                    })
+                } else { None };
+                if let Some(joint) = joint {
+                    self.change(props, joint.pose, None);
+                    status = Some(self.show_joint(&joint, props, painter, view));
+                } else if let Some(pose) = drag_pose(view, drag, pointer, ground, self.edit.stick_to_ground, &snap) {
+                    let follow = self.edit.stick_to_ground && (!snap.on || snap.level == Level::Ground) && drag.handle == Handle::Ground;
                     self.change(props, pose, follow.then_some(ground));
                     status = Some(format!("XYZ {:.2} / {:.2} / {:.2} | scale {:.3}",
                         pose.position.x, pose.position.y, pose.position.z, pose.scale));
@@ -1201,7 +1599,9 @@ impl PropScene<'_, '_> {
             }
             if let Some(pose) = self.selected_pose(props) {
                 let active = self.edit.drag.map(|d| d.handle).or(hovered);
-                draw(painter, view, self.edit.mode, pose.position, view.arm(pose.position), active);
+                if self.edit.drag.is_some() { snap.draw(painter, view, pose.position); }
+                let axes = self.edit.drag.map_or_else(|| snap.axes(), |d| d.axes);
+                draw(painter, view, self.edit.mode, pose.position, view.arm(pose.position), &axes, active);
             }
         }
         status
@@ -1209,24 +1609,27 @@ impl PropScene<'_, '_> {
 }
 
 fn drag_pose(view: &View, drag: Drag, pointer: egui::Pos2,
-             ground: &dyn Fn(Vec2) -> Option<f32>, stick: bool) -> Option<Pose> {
+             ground: &dyn Fn(Vec2) -> Option<f32>, stick: bool, snap: &Snap) -> Option<Pose> {
     let ray = view.ray(pointer)?;
     let mut pose = drag.start;
     match drag.handle {
         Handle::Axis(i) => {
-            pose.position += AXES[i] * (axis_parameter(ray, drag.start.position, AXES[i]) - drag.along);
+            pose.position += drag.axes[i] * (axis_parameter(ray, drag.start.position, drag.axes[i]) - drag.along);
+            if snap.on { pose.position = snap.along(i, pose.position); }
         }
         Handle::Ground => {
             pose.position += plane_hit(ray, drag.start.position, Vec3::Y)? - drag.hit;
-            if stick {
+            if snap.on { pose.position = snap.spot(pose.position); }
+            if stick && (!snap.on || snap.level != Level::Grid) {
                 let flat = |p: Vec3| Vec2::new(p.x, p.z);
                 if let (Some(old), Some(new)) = (ground(flat(drag.start.position)), ground(flat(pose.position))) {
                     pose.position.y = drag.start.position.y + new - old;
                 }
+                if snap.on && snap.level == Level::Steps { pose.position = snap.along(1, pose.position); }
             }
         }
         Handle::Ring(i) => {
-            let axis = AXES[i];
+            let axis = drag.axes[i];
             // Seen edge-on the ring plane gives no stable point: use the screen angle.
             let angle = if ray.direction.dot(axis).abs() > 0.2 {
                 let from = drag.hit - drag.start.position;
@@ -1240,7 +1643,10 @@ fn drag_pose(view: &View, drag: Drag, pointer: egui::Pos2,
                 let towards = view.camera_transform.translation() - drag.start.position;
                 if axis.dot(towards) >= 0.0 { -turn } else { turn }
             };
+            // Upright turns end on a step of the grid, leaning goes on by steps.
+            let angle = if snap.on && i != 1 { snap.angle(angle) } else { angle };
             pose.rotation = (Quat::from_axis_angle(axis, angle) * drag.start.rotation).normalize();
+            if snap.on && i == 1 { pose.rotation = snap.upright(pose.rotation); }
         }
         Handle::Stretch => {
             // Right or up grows, left or down shrinks.
@@ -1256,14 +1662,14 @@ fn drag_pose(view: &View, drag: Drag, pointer: egui::Pos2,
     pose.position.is_finite().then_some(pose)
 }
 
-fn start_drag(view: &View, handle: Handle, pose: Pose, pointer: egui::Pos2) -> Drag {
+fn start_drag(view: &View, handle: Handle, pose: Pose, axes: [Vec3; 3], pointer: egui::Pos2) -> Drag {
     let (along, hit) = view.ray(pointer).map_or((0.0, pose.position), |ray| match handle {
-        Handle::Axis(i) => (axis_parameter(ray, pose.position, AXES[i]), pose.position),
+        Handle::Axis(i) => (axis_parameter(ray, pose.position, axes[i]), pose.position),
         Handle::Ground => (0.0, plane_hit(ray, pose.position, Vec3::Y).unwrap_or(pose.position)),
-        Handle::Ring(i) => (0.0, plane_hit(ray, pose.position, AXES[i]).unwrap_or(pose.position)),
+        Handle::Ring(i) => (0.0, plane_hit(ray, pose.position, axes[i]).unwrap_or(pose.position)),
         Handle::Scale | Handle::Stretch => (0.0, pose.position),
     });
-    Drag { handle, start: pose, pointer, along, hit }
+    Drag { handle, start: pose, pointer, along, hit, axes }
 }
 
 /// The same gizmo for things that are not AREA props (creatures).
@@ -1281,21 +1687,21 @@ impl Gizmo {
                  -> (Option<Pose>, bool) {
         let arm = view.arm(pose.position);
         let hovered = mouse.pointer.filter(|_| !locked)
-            .and_then(|p| handle_at(view, mode, pose.position, arm, p));
+            .and_then(|p| handle_at(view, mode, pose.position, arm, &AXES, p));
         if !mouse.down {
             self.drag = None;
         }
         let mut moved = None;
         if let Some(pointer) = mouse.pointer {
             if mouse.pressed {
-                self.drag = hovered.map(|handle| start_drag(view, handle, pose, pointer));
+                self.drag = hovered.map(|handle| start_drag(view, handle, pose, AXES, pointer));
             } else if let Some(drag) = self.drag.filter(|d| pointer.distance(d.pointer) > 0.5) {
-                moved = drag_pose(view, drag, pointer, ground, stick);
+                moved = drag_pose(view, drag, pointer, ground, stick, &Snap::default());
             }
         }
         let shown = moved.unwrap_or(pose);
         let active = self.drag.map(|d| d.handle).or(hovered);
-        draw(painter, view, mode, shown.position, view.arm(shown.position), active);
+        draw(painter, view, mode, shown.position, view.arm(shown.position), &AXES, active);
         (moved, active.is_some())
     }
 }
@@ -1323,6 +1729,8 @@ pub fn manipulator(ctx: &egui::Context, view_rect: egui::Rect, edit: &mut PropEd
                     ui.vertical(|ui| {
                         ui.checkbox(&mut edit.locked, "Lock");
                         ui.checkbox(&mut edit.stick_to_ground, "Follow ground");
+                        if can_scale { ui.checkbox(&mut edit.snap.on, "Snap (G)");
+                            ui.checkbox(&mut edit.snap.parts, "Join (J)"); }
                     });
                     ui.separator();
                     ui.add_enabled_ui(!edit.locked, |ui| {
@@ -1403,15 +1811,28 @@ pub fn panel(ui: &mut egui::Ui, edit: &mut PropEdit, props: &[AreaProp], editabl
         ui.small("Editing needs an open AREA or zone (not a model preview).");
         return;
     }
+    crate::prop_snap::panel(ui, edit);
     sets_panel(ui, edit);
     if let Some(model) = edit.placement.model.clone() {
         ui.group(|ui| {
             ui.colored_label(egui::Color32::DARK_GREEN,
                 format!("Placing: {}", model.rsplit(['/', '\\']).next().unwrap_or(&model)));
-            ui.small("Click on the ground | R turns 15° | Alt+Drag sizes | Alt+Click an object takes its model");
+            if !edit.lines() { ui.small("Click on the ground | R turns | G snaps | J joins parts | L draws a line | Alt+Drag sizes | Alt+Click an object takes its model"); }
             if let Some(set) = &edit.placement.set {
                 ui.colored_label(egui::Color32::DARK_GREEN,
                     format!("Set \"{}\": {} objects go down with every click", set.name, set.items.len()));
+            }
+            if edit.placement.set.is_none() {
+                let mut on = edit.line.on;
+                if ui.checkbox(&mut on, "Draw as a line (L)").on_hover_text("Walls, fences and ways from point to point.").changed() {
+                    edit.request = Some(Request::Line);
+                }
+            }
+            if edit.lines() {
+                edit.line.panel(ui);
+                ui.add(egui::Slider::new(&mut edit.placement.scale, 0.1..=20.0).logarithmic(true).text("Scale"));
+                if ui.button("Stop placing (Esc)").clicked() { edit.placement.model = None; }
+                return;
             }
             let p = &mut edit.placement;
             ui.checkbox(&mut p.align_to_slope, "Align to slope");
@@ -1480,11 +1901,12 @@ pub fn panel(ui: &mut egui::Ui, edit: &mut PropEdit, props: &[AreaProp], editabl
             if ui.button("Delete (Del)").clicked() { edit.request = Some(Request::Delete); }
             if let Some(model) = prop.model_path.clone() {
                 if ui.button("Place more").clicked() { edit.start_placing(model); }
+                if ui.button("Draw a line (L)").clicked() { edit.request = Some(Request::Line); }
             }
         });
     } else {
         ui.small("Click selects | Shift+Click adds | drag over empty ground: rectangle | \
-            Alt+Drag resizes | Shift+Wheel turns");
+            Alt+Drag resizes | Shift+Wheel or R turns | G snaps, J joins parts, Ctrl the opposite");
     }
     ui.horizontal(|ui| {
         if ui.add_enabled(edit.changes() > 0, egui::Button::new("Undo")).clicked() {
@@ -1620,8 +2042,10 @@ fn draw_circle(painter: &egui::Painter, view: &View, centre: Vec3, radius: f32,
     }
 }
 
-fn draw_box(painter: &egui::Painter, view: &View, b: [Vec3; 8]) {
-    let stroke = egui::Stroke::new(1.0, HIGHLIGHT);
+fn draw_box(painter: &egui::Painter, view: &View, b: [Vec3; 8]) { draw_box_in(painter, view, b, HIGHLIGHT) }
+
+fn draw_box_in(painter: &egui::Painter, view: &View, b: [Vec3; 8], color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
     for (a, c) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
                    (0, 4), (1, 5), (2, 6), (3, 7)] {
         if let (Some(a), Some(c)) = (view.screen(b[a]), view.screen(b[c])) {
@@ -1634,6 +2058,12 @@ fn draw_box(painter: &egui::Painter, view: &View, b: [Vec3; 8]) {
 fn slope_normal(ground: &dyn Fn(Vec2) -> Option<f32>, at: Vec3) -> Vec3 {
     let height = |dx: f32, dz: f32| ground(Vec2::new(at.x + dx, at.z + dz)).unwrap_or(at.y);
     Vec3::new(height(-0.5, 0.0) - height(0.5, 0.0), 1.0, height(0.0, -0.5) - height(0.0, 0.5)).normalize()
+}
+
+/// Unknown record fields are taken from a record of the same model.
+fn template(props: &[AreaProp], model: &str) -> [u8; 104] {
+    props.iter().find(|p| p.model_path.as_deref().is_some_and(|m| same_model(m, model)))
+        .map_or_else(|| default_record(model), |p| p.raw_record)
 }
 
 /// The fields a client record has when no prop of the model is around to copy.
@@ -1670,7 +2100,7 @@ fn ring(centre: Vec3, axis: Vec3, radius: f32) -> impl Iterator<Item = Vec3> {
     })
 }
 
-fn handle_at(view: &View, mode: Mode, pivot: Vec3, arm: f32, pointer: egui::Pos2) -> Option<Handle> {
+fn handle_at(view: &View, mode: Mode, pivot: Vec3, arm: f32, axes: &[Vec3; 3], pointer: egui::Pos2) -> Option<Handle> {
     let centre = view.screen(pivot)?;
     match mode {
         Mode::Select => None,
@@ -1679,16 +2109,16 @@ fn handle_at(view: &View, mode: Mode, pivot: Vec3, arm: f32, pointer: egui::Pos2
                 return Some(Handle::Ground);
             }
             nearest((0..3).filter_map(|i| {
-                Some((Handle::Axis(i), segment_distance(pointer, centre, view.screen(pivot + AXES[i] * arm)?)))
+                Some((Handle::Axis(i), segment_distance(pointer, centre, view.screen(pivot + axes[i] * arm)?)))
             }))
         }
-        Mode::Rotate => nearest((0..3).filter_map(|i| {
-            let points: Vec<_> = ring(pivot, AXES[i], arm).filter_map(|p| view.screen(p)).collect();
+        Mode::Rotate | Mode::Turn => nearest(mode.rings().filter_map(|i| {
+            let points: Vec<_> = ring(pivot, axes[i], arm).filter_map(|p| view.screen(p)).collect();
             points.windows(2).map(|w| segment_distance(pointer, w[0], w[1]))
                 .min_by(f32::total_cmp).map(|d| (Handle::Ring(i), d))
         })),
         Mode::Scale => {
-            let reach = (0..3).filter_map(|i| view.screen(pivot + AXES[i] * arm))
+            let reach = (0..3).filter_map(|i| view.screen(pivot + axes[i] * arm))
                 .map(|p| p.distance(centre)).fold(20.0, f32::max);
             (pointer.distance(centre) < reach + GRAB).then_some(Handle::Scale)
         }
@@ -1699,7 +2129,7 @@ fn nearest(candidates: impl Iterator<Item = (Handle, f32)>) -> Option<Handle> {
     candidates.filter(|c| c.1 < GRAB).min_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0)
 }
 
-fn draw(painter: &egui::Painter, view: &View, mode: Mode, pivot: Vec3, arm: f32, active: Option<Handle>) {
+fn draw(painter: &egui::Painter, view: &View, mode: Mode, pivot: Vec3, arm: f32, axes: &[Vec3; 3], active: Option<Handle>) {
     let Some(centre) = view.screen(pivot) else { return };
     let style = |handle: Handle, color: egui::Color32| {
         if active == Some(handle) { egui::Stroke::new(4.0, HIGHLIGHT) } else { egui::Stroke::new(2.5, color) }
@@ -1710,7 +2140,7 @@ fn draw(painter: &egui::Painter, view: &View, mode: Mode, pivot: Vec3, arm: f32,
         }
         Mode::Move => {
             for i in 0..3 {
-                if let Some(tip) = view.screen(pivot + AXES[i] * arm) {
+                if let Some(tip) = view.screen(pivot + axes[i] * arm) {
                     let stroke = style(Handle::Axis(i), AXIS_COLORS[i]);
                     painter.line_segment([centre, tip], stroke);
                     painter.circle_filled(tip, 5.0, stroke.color);
@@ -1718,15 +2148,15 @@ fn draw(painter: &egui::Painter, view: &View, mode: Mode, pivot: Vec3, arm: f32,
             }
             painter.circle_filled(centre, 6.0, style(Handle::Ground, egui::Color32::WHITE).color);
         }
-        Mode::Rotate => {
-            for i in 0..3 {
-                let points: Vec<_> = ring(pivot, AXES[i], arm).filter_map(|p| view.screen(p)).collect();
+        Mode::Rotate | Mode::Turn => {
+            for i in mode.rings() {
+                let points: Vec<_> = ring(pivot, axes[i], arm).filter_map(|p| view.screen(p)).collect();
                 painter.line(points, style(Handle::Ring(i), AXIS_COLORS[i]));
             }
         }
         Mode::Scale => {
             for i in 0..3 {
-                if let Some(tip) = view.screen(pivot + AXES[i] * arm) {
+                if let Some(tip) = view.screen(pivot + axes[i] * arm) {
                     let stroke = style(Handle::Scale, AXIS_COLORS[i]);
                     painter.line_segment([centre, tip], stroke);
                     painter.rect_filled(egui::Rect::from_center_size(tip, egui::vec2(9.0, 9.0)), 0.0, stroke.color);
@@ -1820,6 +2250,17 @@ mod tests {
         assert_eq!(edit.chosen(), [4]);
         edit.toggle(4);
         assert_eq!(edit.selected, None);
+    }
+
+    #[test]
+    fn a_part_does_not_join_where_one_stands() {
+        let pose = |x: f32, yaw: f32| Pose { position: Vec3::X * x, rotation: Quat::from_rotation_y(yaw), scale: 1.0 };
+        let parts = [Part { index: 0, model: "fence".into(), pose: pose(0.0, 0.0), size: None }];
+        let size = Some((Vec3::ZERO, Vec3::new(5.0, 2.0, 0.3)));
+        assert!(occupied(&parts, "fence", pose(0.4, 0.15), size));
+        assert!(!occupied(&parts, "fence", pose(4.9, 0.0), size));
+        assert!(!occupied(&parts, "fence", pose(0.7, std::f32::consts::PI), size));
+        assert!(!occupied(&parts, "post", pose(0.0, 0.0), size));
     }
 
     #[test]

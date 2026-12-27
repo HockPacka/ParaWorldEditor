@@ -3,10 +3,10 @@
 //! last thing that was done, whatever tool is open.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind { Height, Paint, Clutter, Objects, Masks, Places }
+pub enum Kind { Height, Paint, Clutter, Objects, Masks, Places, Water, Sky }
 
-pub const KINDS: [Kind; 6] = [Kind::Height, Kind::Paint, Kind::Clutter, Kind::Objects, Kind::Masks,
-    Kind::Places];
+pub const KINDS: [Kind; 8] = [Kind::Height, Kind::Paint, Kind::Clutter, Kind::Objects, Kind::Masks,
+    Kind::Places, Kind::Water, Kind::Sky];
 const LIMIT: usize = 128;
 
 /// What a tool answered to "take your last step back".
@@ -28,7 +28,7 @@ pub struct Entry {
 
 #[derive(Default)]
 pub struct History {
-    seen: [u64; 6],
+    seen: [u64; 8],
     done: Vec<Entry>,
     undone: Vec<Entry>,
     /// Goes up with every step, undo and redo.
@@ -38,7 +38,7 @@ pub struct History {
 impl History {
     /// File the steps the tools took since the last call. A counter that went
     /// down belongs to a tool that was reset.
-    pub fn observe(&mut self, counts: [u64; 6], label: &dyn Fn(Kind) -> String) {
+    pub fn observe(&mut self, counts: [u64; 8], label: &dyn Fn(Kind) -> String) {
         for (i, kind) in KINDS.into_iter().enumerate() {
             for _ in self.seen[i]..counts[i] {
                 self.done.push(Entry { kinds: vec![kind], label: label(kind) });
@@ -54,7 +54,7 @@ impl History {
 
     /// File the steps taken since the last call as one: undone and redone
     /// together, whichever tools they belong to.
-    pub fn observe_group(&mut self, counts: [u64; 6], label: &str) {
+    pub fn observe_group(&mut self, counts: [u64; 8], label: &str) {
         let before = self.done.len();
         self.observe(counts, &|_| label.to_string());
         if self.done.len() <= before + 1 { return; }
@@ -110,9 +110,9 @@ mod tests {
     fn steps_come_back_in_the_order_they_were_made() {
         let mut history = History::default();
         let name = |k: Kind| format!("{k:?}");
-        history.observe([1, 0, 0, 0, 0, 0], &name);
-        history.observe([1, 1, 0, 0, 0, 0], &name);
-        history.observe([1, 1, 0, 1, 0, 0], &name);
+        history.observe([1, 0, 0, 0, 0, 0, 0, 0], &name);
+        history.observe([1, 1, 0, 0, 0, 0, 0, 0], &name);
+        history.observe([1, 1, 0, 1, 0, 0, 0, 0], &name);
         let mut order = Vec::new();
         let mut apply = |k| { order.push(k); if k == Kind::Paint { Outcome::Gone } else { Outcome::Done } };
         assert_eq!(history.step(false, &mut apply), "Undo: Objects");
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(history.serial, serial + 1);
         // Steps filed together come back together, newest first.
         let mut history = History::default();
-        history.observe_group([1, 1, 0, 2, 0, 0], "Paste");
+        history.observe_group([1, 1, 0, 2, 0, 0, 0, 0], "Paste");
         assert_eq!(history.done().len(), 1);
         let mut order = Vec::new();
         assert_eq!(history.step(false, &mut |k| { order.push(k); Outcome::Done }), "Undo: Paste");
@@ -133,11 +133,11 @@ mod tests {
         assert_eq!(history.step(true, &mut |k| { order.push(k); Outcome::Done }), "Redo: Paste");
         assert_eq!(order, [Kind::Height, Kind::Paint, Kind::Objects, Kind::Objects]);
         let mut history = History::default();
-        history.observe([1, 0, 0, 0, 0, 0], &name);
-        history.observe([1, 1, 0, 0, 0, 0], &name);
+        history.observe([1, 0, 0, 0, 0, 0, 0, 0], &name);
+        history.observe([1, 1, 0, 0, 0, 0, 0, 0], &name);
         history.step(false, &mut |_| Outcome::Done);
         // A new step ends the redo line.
-        history.observe([2, 1, 0, 0, 0, 0], &name);
+        history.observe([2, 1, 0, 0, 0, 0, 0, 0], &name);
         assert!(history.undone().is_empty());
     }
 }

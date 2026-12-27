@@ -21,6 +21,8 @@ use crate::terrain_splat::SPLAT_CELL_SAMPLES;
 use crate::{ParaWorldState, LoadedArea, OrbitCamera};
 
 const CELL: f32 = 32.0;
+/// Plants of own maps have more detail than the game's; they get this many times the limit.
+const OWN_ROOM: usize = 12;
 /// Vertex and index limit of one cell's buffers in the client.
 const MAX_VERTICES: usize = 0x4000;
 const MAX_INDICES: usize = 0x10000;
@@ -98,6 +100,8 @@ pub struct ClutterField {
     edited: Option<(IVec2, Arc<RawArea>, Arc<HeightGrid>)>,
     /// Painted weights of the edited tile; the AREA copy still has the old ones.
     edited_paint: Option<Vec<u8>>,
+    /// Its painted ground colour, which the AREA copy does not have yet either.
+    edited_tint: Option<Vec<u8>>,
     edited_revision: (u64, u64, u64),
     /// Frames since the edited tile changed.
     waited: u8,
@@ -186,18 +190,23 @@ pub fn update_field(
     // A few frames later: the end of a stroke and a change of tile have enough to do.
     if field.waited > 3 {
         field.waited = 0;
-        let old = (field.edited.take(), field.edited_paint.take());
+        let old = (field.edited.take(), field.edited_paint.take(), field.edited_tint.take());
         field.edited = loaded.tile.as_ref().zip(edit.grid()).map(|(source, grid)| {
             let mut area = if paint.ready() { paint.preview_area(source) } else { source.clone() };
             clutter_paint.apply_preview(&mut area);
             (first_cell(edit.origin), Arc::new(area), Arc::new(grid))
         });
         field.edited_paint = paint.ready().then(|| paint.render_weight_overlay()).flatten();
+        field.edited_tint = loaded.tile.as_ref().filter(|_| paint.colors_ready()).map(|source| {
+            let mut tint = Vec::new();
+            paint.upload_splat_tint(source, 0, &mut tint);
+            tint
+        });
         // The same tile changed: rebuild the cells it changed in. Switching tiles keeps them.
         if field.edited_source == edit.source
-            && let ((Some((first, area, grid)), painted), Some((_, new_area, new_grid))) = (&old, field.edited.clone()) {
-            for cell in changed_cells((area, grid, painted.as_deref()),
-                (&new_area, &new_grid, field.edited_paint.as_deref())) {
+            && let ((Some((first, area, grid)), painted, tint), Some((_, new_area, new_grid))) = (&old, field.edited.clone()) {
+            for cell in changed_cells((area, grid, painted.as_deref(), tint.as_deref()),
+                (&new_area, &new_grid, field.edited_paint.as_deref(), field.edited_tint.as_deref())) {
                 field.drop_cell(&mut commands, *first + IVec2::new((cell % 16) as i32, (cell / 16) as i32));
             }
         }
@@ -232,7 +241,9 @@ pub fn update_field(
 
     // Loaded tiles by their first cell; the edited one wins over its streamed copy.
     let edited_paint = field.edited_paint.take();
+    let edited_tint = field.edited_tint.take();
     let mut painted: BTreeMap<(i32, i32), &[u8]> = BTreeMap::new();
+    let mut tints: BTreeMap<(i32, i32), &[u8]> = BTreeMap::new();
     let mut tiles: BTreeMap<(i32, i32), (&RawArea, &HeightGrid)> = BTreeMap::new();
     for (coords, tile) in &streaming.loaded_tiles {
         if let Some(grid) = tile.cached_heights.as_ref() {
@@ -242,6 +253,9 @@ pub fn update_field(
             if let Some(overlay) = tile.splat_weight_overlay.as_deref() {
                 painted.insert((first.x, first.y), overlay);
             }
+            if let Some(tint) = tile.splat_tint.as_deref() {
+                tints.insert((first.x, first.y), tint);
+            }
         }
     }
     let edited = field.edited.clone();
@@ -249,6 +263,9 @@ pub fn update_field(
         tiles.insert((first.x, first.y), (area, grid));
         if let Some(overlay) = edited_paint.as_deref() {
             painted.insert((first.x, first.y), overlay);
+        }
+        if let Some(tint) = edited_tint.as_deref() {
+            tints.insert((first.x, first.y), tint);
         }
     }
 
@@ -294,7 +311,7 @@ pub fn update_field(
             .filter_map(|id| catalog.presets.get(&id))
             .map(|preset| preset.density)
             .fold(0.0f32, f32::max);
-        let trials = (max_density as usize * 16).min(8000);
+        let trials = ((max_density * 16.0).round() as usize).min(8000);
         if trials == 0 {
             field.cells.insert(cell, Vec::new());
             continue;
@@ -409,7 +426,18 @@ pub fn update_field(
             let Some(parts) = parts else { continue };
             let vertices: usize = parts.iter().map(|p| p.positions.len()).sum();
             let indices: usize = parts.iter().map(|p| p.indices.len()).sum();
-            if vertex_total + vertices > MAX_VERTICES || index_total + indices > MAX_INDICES {
+            let h = |x: f32, z: f32| {
+                sample_height(grid, x.clamp(0.0, 256.0), z.clamp(0.0, 256.0))
+                    .map_or(height, |s| s.0)
+            };
+            // One grid step of the height samples is 2 m.
+            let ground_normal = Vec3::new(h(vx - 0.5, vz) - h(vx + 0.5, vz), 2.0,
+                h(vx, vz - 0.5) - h(vx, vz + 0.5)).normalize();
+            if preset.max_slope > 0.0 && ground_normal.y < preset.max_slope.to_radians().cos() {
+                continue;
+            }
+            let room = if crate::godot_project::is_scene(&asset.path) { OWN_ROOM } else { 1 };
+            if vertex_total + vertices > MAX_VERTICES * room || index_total + indices > MAX_INDICES * room {
                 break;
             }
             vertex_total += vertices;
@@ -421,22 +449,17 @@ pub fn update_field(
                 *by_model.entry(key).or_default() += 1;
             }
 
-            let scale = asset.min_scale + rolls[3] * (1.0 - asset.min_scale);
+            let scale = asset.min_scale + rolls[3] * (asset.max_scale - asset.min_scale);
             let yaw = asset.rotation_min + rolls[4] * (asset.rotation_max - asset.rotation_min);
-            let h = |x: f32, z: f32| {
-                sample_height(grid, x.clamp(0.0, 256.0), z.clamp(0.0, 256.0))
-                    .map_or(height, |s| s.0)
-            };
-            // One grid step of the height samples is 2 m.
-            let ground_normal = Vec3::new(h(vx - 0.5, vz) - h(vx + 0.5, vz), 2.0,
-                h(vx, vz - 0.5) - h(vx, vz + 0.5)).normalize();
             let mut rotation = Quat::from_rotation_y(yaw);
             if asset.flags & 2 != 0 {
                 rotation = Quat::from_rotation_arc(Vec3::Y, ground_normal) * rotation;
             }
             // Ground colour: the terrain tint, and for flag 4 the blend of the
             // layer colours relative to the layer the plant grows on.
-            let mut ground = Vec3::from_array(crate::terrain_material::macro_tint(source, px, pz));
+            let mut ground = tints.get(&(first.x, first.y))
+                .and_then(|tint| tint_at(tint, cell_index, px, pz))
+                .unwrap_or_else(|| Vec3::from_array(crate::terrain_material::macro_tint(source, px, pz)));
             if std::env::var_os("PARAWORLD_CLUTTER_NOGROUND").is_some() { ground = Vec3::ONE; }
             let mut excess = Vec3::ZERO;
             if asset.flags & 4 != 0 && let Some(own) = average[slot] {
@@ -514,11 +537,20 @@ pub fn update_field(
         field.cells.insert(cell, entities);
         field.instances.insert(cell, placed);
     }
-    drop(painted);
+    drop((painted, tints));
     field.edited_paint = edited_paint;
+    field.edited_tint = edited_tint;
 }
 
-pub(crate) type Ground<'a> = (&'a RawArea, &'a HeightGrid, Option<&'a [u8]>);
+/// A tile, its heights, its painted weights and its ground colour.
+pub(crate) type Ground<'a> = (&'a RawArea, &'a HeightGrid, Option<&'a [u8]>, Option<&'a [u8]>);
+
+/// Ground colour of a tile's tint pixels (65 x 65 per cell), 1 being neutral.
+fn tint_at(tint: &[u8], cell: usize, x: usize, z: usize) -> Option<Vec3> {
+    let row = (cell / 16 * SPLAT_CELL_SAMPLES + z) * 16 * SPLAT_CELL_SAMPLES;
+    let at = (row + cell % 16 * SPLAT_CELL_SAMPLES + x) * 4;
+    tint.get(at..at + 3).map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 128.0)
+}
 
 /// Cells whose plants can differ between two states of a tile.
 pub(crate) fn changed_cells(old: Ground, new: Ground) -> Vec<usize> {
@@ -537,11 +569,12 @@ pub(crate) fn changed_cells(old: Ground, new: Ground) -> Vec<usize> {
         }) || (0..SPLAT_CELL_SAMPLES).any(|z| {
             let start = ((cz * SPLAT_CELL_SAMPLES + z) * 16 + cx) * side;
             let row = start..start + side;
-            match (old.2, new.2) {
-                (Some(a), Some(b)) => a[row.clone()] != b[row],
-                (Some(one), None) | (None, Some(one)) => one[row].iter().any(|&v| v != 0),
+            let weights = match (old.2, new.2) {
+                (Some(a), Some(b)) => a[row.clone()] != b[row.clone()],
+                (Some(one), None) | (None, Some(one)) => one[row.clone()].iter().any(|&v| v != 0),
                 (None, None) => false,
-            }
+            };
+            weights || matches!((old.3, new.3), (Some(a), Some(b)) if a.len() == b.len() && a[row.clone()] != b[row])
         })
     }).collect()
 }
@@ -578,8 +611,11 @@ fn shaped_weights(raw: [f32; 4], scales: [f32; 4]) -> [f32; 4] {
 
 fn copy_part(mesh: &Mesh, material: &StandardMaterial) -> Option<Part> {
     let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?.to_vec();
-    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
-        return None;
+    let uvs: Vec<[f32; 2]> = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+        Some(VertexAttributeValues::Float32x2(uvs)) =>
+            uvs.iter().map(|uv| material.uv_transform.transform_point2(Vec2::from_array(*uv)).to_array()).collect(),
+        // Only plants of own maps come without: a plain colour.
+        _ => vec![[0.0; 2]; positions.len()],
     };
     let base = material.base_color.to_linear();
     let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
@@ -594,7 +630,7 @@ fn copy_part(mesh: &Mesh, material: &StandardMaterial) -> Option<Part> {
     Some(Part {
         texture: material.base_color_texture.clone(),
         cutout: !matches!(material.alpha_mode, AlphaMode::Opaque),
-        positions, uvs: uvs.clone(), colors, indices,
+        positions, uvs, colors, indices,
     })
 }
 
@@ -650,13 +686,20 @@ mod tests {
         let flat = grid(None);
         let side = SPLAT_CELL_SAMPLES * 16 * 4;
         let mut paint = vec![0u8; side * SPLAT_CELL_SAMPLES * 16];
-        assert!(changed_cells((&area, &flat, None), (&area, &flat, Some(&paint))).is_empty());
+        assert!(changed_cells((&area, &flat, None, None), (&area, &flat, Some(&paint), None)).is_empty());
         // One texel in the second cell of the second row.
         paint[side * SPLAT_CELL_SAMPLES + SPLAT_CELL_SAMPLES * 4] = 255;
-        assert_eq!(changed_cells((&area, &flat, None), (&area, &flat, Some(&paint))), [17]);
-        assert_eq!(changed_cells((&area, &flat, Some(&paint)), (&area, &flat, None)), [17]);
+        assert_eq!(changed_cells((&area, &flat, None, None), (&area, &flat, Some(&paint), None)), [17]);
+        assert_eq!(changed_cells((&area, &flat, Some(&paint), None), (&area, &flat, None, None)), [17]);
+        // So does a new ground colour, which the plants take over.
+        let side = 16 * SPLAT_CELL_SAMPLES;
+        let grey = vec![128u8; side * side * 4];
+        let mut tint = grey.clone();
+        tint[((SPLAT_CELL_SAMPLES + 3) * side + SPLAT_CELL_SAMPLES + 2) * 4 + 1] = 64;
+        assert_eq!(changed_cells((&area, &flat, None, Some(&grey)), (&area, &flat, None, Some(&tint))), [17]);
+        assert_eq!(tint_at(&tint, 17, 2, 3), Some(Vec3::new(1.0, 0.5, 1.0)));
         // A height on a shared corner belongs to four cells.
-        assert_eq!(changed_cells((&area, &flat, None), (&area, &grid(Some(16 * 257 + 16)), None)), [0, 1, 16, 17]);
+        assert_eq!(changed_cells((&area, &flat, None, None), (&area, &grid(Some(16 * 257 + 16)), None, None)), [0, 1, 16, 17]);
     }
 
     #[test]

@@ -24,6 +24,23 @@ pub struct PropSet {
     pub items: Vec<SetItem>,
 }
 
+impl PropSet {
+    /// Where its objects end up when it goes down at `at`, as (model, pose). Those
+    /// without ground below take the height of `at`.
+    pub fn poses(&self, at: Vec3, turn: Quat, size: f32, ground: &dyn Fn(Vec2) -> Option<f32>) -> Vec<(String, crate::prop_edit::Pose)> {
+        self.items.iter().map(|item| {
+            let spot = turn * Vec3::new(item.offset.x, 0.0, item.offset.y) * size;
+            let (x, z) = (at.x + spot.x, at.z + spot.z);
+            let base = ground(Vec2::new(x, z)).unwrap_or(at.y);
+            (item.model.clone(), crate::prop_edit::Pose {
+                position: Vec3::new(x, base + item.lift * size, z),
+                rotation: (turn * item.rotation).normalize(),
+                scale: (item.scale * size).clamp(0.05, 100.0),
+            })
+        }).collect()
+    }
+}
+
 #[derive(Default)]
 pub struct PropSets {
     list: Option<Vec<PropSet>>,

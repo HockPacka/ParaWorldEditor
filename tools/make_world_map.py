@@ -110,7 +110,9 @@ class Table:
 
 def table(name):
     own = os.path.join(GAME, 'DB', name + '.tbl')
-    with open(own if os.path.isfile(own) else os.path.join(SERVER_TABLES, name + '.tbl'), 'rb') as f:
+    places = [own, os.path.join(SERVER_TABLES, name + '.tbl'),
+              os.path.join(os.environ.get('PARAWORLD_CLIENT_TABLES') or SERVER_TABLES, name + '.tbl')]
+    with open(next((p for p in places if os.path.isfile(p)), places[1]), 'rb') as f:
         return Table(f.read())
 
 

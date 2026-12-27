@@ -45,6 +45,9 @@ pub struct Kind {
     pub model: Option<String>,
     pub scale: f32,
     pub faction: u32,
+    /// The server's entity type, such as a mailbox, and the clothes of a person.
+    pub kind: u32,
+    pub outfit: u32,
 }
 
 #[derive(Debug, Default)]
@@ -54,10 +57,15 @@ pub struct NpcData {
     pub worlds: Vec<(u32, usize)>,
     /// Every world that uses this map.
     pub map_worlds: Vec<u32>,
-    /// All creatures with a model, by name.
+    /// All creatures with a look, by name; people are put together by the game and have no model of their own.
     pub kinds: Vec<Kind>,
     /// From a Bezgelor server, which works the health out from the level.
     pub bezgelor: bool,
+}
+
+/// The type under which the servers send a creature; the client's table counts the same up to the simple objects.
+fn entity_type(creation: u32) -> u32 {
+    if creation == 20 { 32 } else { creation }
 }
 
 pub fn kind_name(kind: u32) -> &'static str {
@@ -227,6 +235,10 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
         let best = of_group.entry(value(0)).or_insert(entry);
         *best = (*best).max(entry);
     }
+    let outfits = table(index, "Creature2OutfitGroupEntry")?;
+    let outfits: HashMap<u32, u32> = rows(&outfits, "Creature2OutfitGroupEntry", &["creature2OutfitGroupId", "creature2OutfitInfoId"])?
+        .iter().map(|(&id, r)| (id, r[0].as_id().unwrap_or(0), r[1].as_id().unwrap_or(0)))
+        .collect::<std::collections::BTreeSet<_>>().into_iter().rev().map(|(_, group, outfit)| (group, outfit)).collect();
     let factions = table(index, "Faction2")?;
     let factions = rows(&factions, "Faction2", &["localizedTextIdName"])?;
     let nodes_table = table(index, "Spline2Node")?;
@@ -263,22 +275,24 @@ pub fn load(map: &str, index: &AssetIndex) -> Result<NpcData, String> {
         npc.path = paths.get(&npc.spline).map(|p| p.iter().map(|n| n.1).collect()).unwrap_or_default();
     }
     let creature_table = table(index, "Creature2")?;
-    let factions_of: HashMap<u32, u32> = if creature_table.column("factionId").is_some() {
-        rows(&creature_table, "Creature2", &["factionId"])?.iter()
-            .map(|(&id, r)| (id, r[0].as_id().unwrap_or(0))).collect()
-    } else {
-        HashMap::new()
+    let column_of = |name: &str| -> Result<HashMap<u32, u32>, String> {
+        if creature_table.column(name).is_none() { return Ok(HashMap::new()); }
+        Ok(rows(&creature_table, "Creature2", &[name])?.iter().map(|(&id, r)| (id, r[0].as_id().unwrap_or(0))).collect())
     };
+    let factions_of = column_of("factionId")?;
+    let (types, clothes) = (column_of("CreationTypeEnum")?, column_of("creature2OutfitGroupId")?);
     let mut kinds: Vec<Kind> = creatures.iter().filter_map(|(&creature, row)| {
         let display = row[1].as_id().and_then(|group| of_group.get(&group)).map_or(0, |d| d.2);
         let model = displays.get(&display).and_then(|d| d[0].as_text())
             .filter(|p| !p.is_empty()).map(str::to_owned);
         let size = |sizes: &HashMap<u32, f32>, id: u32| sizes.get(&id).copied().filter(|&s| s > 0.0).unwrap_or(1.0);
-        model.as_ref()?;
+        displays.get(&display)?;
         Some(Kind {
             creature, name: text(row[0].as_id()).or_else(|| texts.is_none().then(|| format!("Creature {creature}")))?, display, model,
             scale: (size(&creature_sizes, creature) * size(&display_sizes, display)).clamp(0.05, 50.0),
             faction: factions_of.get(&creature).copied().filter(|&f| f != 0).unwrap_or(171),
+            kind: entity_type(types.get(&creature).copied().unwrap_or(0)),
+            outfit: clothes.get(&creature).and_then(|group| outfits.get(group)).copied().unwrap_or(0),
         })
     }).collect();
     if kinds.is_empty() {

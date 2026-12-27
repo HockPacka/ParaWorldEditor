@@ -52,6 +52,15 @@ fn project_layer(position: vec3<f32>, projection: u32) -> vec2<f32> {
     }
 }
 
+// Painted texture size: the step lies in the lower half of the tint alpha, see texture_size.rs.
+// How often each step repeats the textures, 1 / SIZES there.
+fn size_repeats(texel: vec2<i32>) -> f32 {
+    let alpha = u32(round(textureLoad(tint_map, texel, 0).a * 255.0));
+    var repeats = array<f32, 16>(1.0, 0.8, 0.6, 0.4, 0.2, 1.6, 1.4, 1.2,
+        1.0, 4.0, 1.0 / 0.35, 2.0, 0.5, 1.0 / 3.5, 1.0 / 7.0, 0.1);
+    return repeats[((alpha >> 4u) ^ alpha) & 15u];
+}
+
 fn unit_axis(axis: vec3<f32>) -> vec3<f32> {
     return axis * inverseSqrt(max(dot(axis, axis), 1e-12));
 }
@@ -195,6 +204,27 @@ fn fragment(
         var normals: array<vec3<f32>, 4>;
         var height_scores = vec4<f32>(0.0);
         var complete_height_data = true;
+        // The four texels around may ask for different sizes: each is drawn once, by its share.
+        let spot = vec2<f32>(cell) * samples + cell_sample - vec2<f32>(0.5);
+        let corner = vec2<i32>(floor(spot));
+        let part = spot - floor(spot);
+        let last = vec2<i32>(map_size) - vec2<i32>(1);
+        var sizes = vec4<f32>(
+            size_repeats(min(corner, last)),
+            size_repeats(min(corner + vec2<i32>(1, 0), last)),
+            size_repeats(min(corner + vec2<i32>(0, 1), last)),
+            size_repeats(min(corner + vec2<i32>(1, 1), last)));
+        var shares = vec4<f32>((1.0 - part.x) * (1.0 - part.y), part.x * (1.0 - part.y),
+            (1.0 - part.x) * part.y, part.x * part.y);
+        for (var a = 1u; a < 4u; a++) {
+            for (var b = 0u; b < a; b++) {
+                if (sizes[a] == sizes[b]) {
+                    shares[b] += shares[a];
+                    shares[a] = 0.0;
+                    break;
+                }
+            }
+        }
         for (var slot = 0u; slot < 4u; slot++) {
             let id = u32(ids[slot]);
             let w = base_weights[slot];
@@ -202,14 +232,22 @@ fn fragment(
                 let layer = splat.layers[id];
                 let projection = u32(layer.y) & 3u;
                 splat_materials[slot] = u32(layer.y) >> 2u;
-                let p = project_layer(meters, projection) * layer.x;
-                let grad_x = project_layer(dx, projection) * layer.x;
-                let grad_y = project_layer(dy, projection) * layer.x;
                 ramp_weights[slot] = w;
-                colors[slot] = textureSampleGrad(albedo_layers, layer_sampler, p, id, grad_x, grad_y).rgb;
                 let has_height = layer.z >= 0.0;
-                if (use_normals || (mixed && has_height)) {
-                    let surface = textureSampleGrad(normal_layers, layer_sampler, p, id, grad_x, grad_y);
+                let need_surface = use_normals || (mixed && has_height);
+                var surface = vec4<f32>(0.0);
+                for (var k = 0u; k < 4u; k++) {
+                    if (shares[k] <= 0.001) { continue; }
+                    let repeats = layer.x * sizes[k];
+                    let p = project_layer(meters, projection) * repeats;
+                    let grad_x = project_layer(dx, projection) * repeats;
+                    let grad_y = project_layer(dy, projection) * repeats;
+                    colors[slot] += textureSampleGrad(albedo_layers, layer_sampler, p, id, grad_x, grad_y).rgb * shares[k];
+                    if (need_surface) {
+                        surface += textureSampleGrad(normal_layers, layer_sampler, p, id, grad_x, grad_y) * shares[k];
+                    }
+                }
+                if (need_surface) {
                     if (use_normals) {
                         normals[slot] = projected_normal(surface.rg, projection, axes, surface_normal, splat.surface_options.y);
                     }
@@ -270,7 +308,7 @@ fn fragment(
                     debug_color = vec3<f32>(channel);
                 }
                 case 4u: { debug_color = tint_sample.rgb; }
-                case 5u: { debug_color = vec3<f32>(tint_sample.a); }
+                case 5u: { debug_color = vec3<f32>(floor(tint_sample.a * 255.0 / 16.0) / 15.0); }
                 case 6u: { debug_color = pbr_input.N * 0.5 + 0.5; }
                 default: { debug_color = pbr_input.material.base_color.rgb; }
             }

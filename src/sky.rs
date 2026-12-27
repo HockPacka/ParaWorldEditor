@@ -1761,6 +1761,15 @@ pub fn sync_terrain_sh(
 /// `SH(N)` as a tiny irradiance cubemap.
 const ENV_SIDE: u32 = 4;
 
+/// Light on the ground with this normal, in gamma space, as the terrain shader works it out
+/// for a plain material without shadow.
+pub fn ground_light(sky: &EvaluatedSky, ambient: f32, sun: f32, normal: Vec3) -> Vec3 {
+    if !sky.lighting_sh.iter().any(|c| c.truncate().length_squared() > 0.0) { return Vec3::ONE; }
+    let facing = normal.dot(-sky.sun_direction.normalize_or_zero()).max(0.0);
+    native_ambient(&sky.lighting_sh, normal.to_array()) * ambient.clamp(0.0, 2.0)
+        + sky.sun_light_color.max(Vec3::ZERO) * sun.clamp(0.0, 2.0).powf(1.0 / 2.2) * facing
+}
+
 /// Cosine-convolved SH (divided by pi), as the client packs it for the shader.
 fn native_ambient(sh: &[Vec4; 9], d: [f32; 3]) -> Vec3 {
     const BAND: [f32; 9] = [1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25];

@@ -50,9 +50,41 @@ pub fn open(parat: &Path) -> Result<PathBuf, String> {
     Ok(area)
 }
 
+/// The working AREAs of all tiles of a map folder.
+pub fn open_map(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(run(&["openmap".as_ref(), folder.as_os_str()])?.lines().map(|l| PathBuf::from(l.trim())).filter(|p| p.is_file()).collect())
+}
+
+/// Write several working AREAs into their `.parat`, a few at a time.
+pub fn save_all(pairs: &[(PathBuf, PathBuf)]) -> Vec<Result<(), String>> {
+    let mut results = Vec::new();
+    for group in pairs.chunks(4) {
+        results.extend(std::thread::scope(|scope| {
+            let jobs: Vec<_> = group.iter().map(|(area, parat)| scope.spawn(|| save(area, parat))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("saving failed".into()))).collect::<Vec<_>>()
+        }));
+    }
+    results
+}
+
+/// Store the plant sets of a material (JSON, see `set_clutter` in tools/parat.py).
+pub fn set_plants(folder: &Path, material: u32, sets: &str) -> Result<(), String> {
+    let id = material.to_string();
+    run(&["setclutter".as_ref(), folder.as_os_str(), id.as_ref(), sets.as_ref()])?;
+    crate::own_materials::set(Some(folder))
+}
+
+/// Counts what was saved.
+pub fn saves() -> u64 { SAVES.load(std::sync::atomic::Ordering::Relaxed) }
+static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Write the saved working AREA into its `.parat` and remember the pairing.
 pub fn save(area: &Path, parat: &Path) -> Result<(), String> {
+    let mut scenes = area.as_os_str().to_owned();
+    scenes.push(".scenes");
+    std::fs::write(&scenes, crate::godot_project::uids()).map_err(|e| format!("{}: {e}", Path::new(&scenes).display()))?;
     run(&["update".as_ref(), area.as_os_str(), parat.as_os_str()])?;
+    SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::fs::write(link_file(area), parat.to_string_lossy().as_bytes())
         .map_err(|e| format!("{}: {e}", area.display()))
 }

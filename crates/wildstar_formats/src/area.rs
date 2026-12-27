@@ -14,11 +14,12 @@ pub mod cross_tile_write;
 pub mod height_border;
 pub mod bundle_io;
 pub mod builder;
+pub mod raster;
 pub mod prop_write;
 pub mod zone_write;
 pub mod water_write;
 pub mod data_write;
-pub use metadata::{AreaProp, ZoneSummary, block_description, block_expected_bytes};
+pub use metadata::{AreaProp, props_in, ZoneSummary, block_description, block_expected_bytes};
 
 const BLOCK_SIZES: [usize;32] = [
     722,16,8450,8450,8450,4,64,16,4225,2178,4,578,1,4624,2312,8450,
@@ -525,7 +526,6 @@ fn parse_cells(input:&[u8], compressed:bool,
         pos+=4;
         let delta=(word>>24) as usize;
         let size=(word&0x00ff_ffff) as usize;
-        if size>1_048_576 { return Err("AREA: unreasonable cell size".into()); }
         let bytes=if compressed {
             // The first entry of a compressed (_Low) chunk is the LOD prefix; its size word is not always the decoded length
             // (e.g. 217 = compressed length in the plug maps), so its length is taken from the end of the zlib stream.
@@ -540,7 +540,8 @@ fn parse_cells(input:&[u8], compressed:bool,
                 if status==Status::StreamEnd { break; }
                 if decoded.len()==decoded.capacity() { decoded.reserve(4096); }
                 else if before==(d.total_in(),d.total_out()) { return Err("AREA: truncated zlib cell / decoded size mismatch".into()); }
-                if decoded.len()>1_048_576 { return Err("AREA: unreasonable cell size".into()); }
+                // The size word has 24 bits; a cell with much water takes more than 1 MB.
+                if decoded.len()>0x00ff_ffff { return Err("AREA: unreasonable cell size".into()); }
             }
             if !first && d.total_out()!=size as u64 {
                 return Err("AREA: truncated zlib cell / decoded size mismatch".into());

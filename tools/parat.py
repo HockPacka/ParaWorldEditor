@@ -6,12 +6,20 @@
   python tools/parat.py newmap <folder>                       a map folder of your own
   python tools/parat.py addmaterial <folder> <albedo.png> [normal.png] [metres]
   python tools/parat.py setmaterial <folder> <id> <metres> <height scale> <height offset> <roughness> <surface>
+  python tools/parat.py openmap <folder>                      work copies of all tiles, one path per line
+  python tools/parat.py setclutter <folder> <id> <json>       plants of a material: up to 4 sets of up to 6 scenes
   python tools/parat.py demo   <out.parat> [x z]              a generated tile of our own, for testing
   python tools/parat.py check  <file.area | folder> [limit]    round trip .area -> .parat -> .area, byte compare
 
 Editable after import: heights, holes, material ids, zones, zone flags, clutter selectors, sky ids/weights.
 Weights and colour are decoded too; writing CHANGED ones back to .area is not implemented yet.
 Everything else (props, water, unknown blocks) travels unchanged in WSRW.
+WATR (kind of water per 2 m) and WATL (its level at the corners) repeat the water for importers.
+TSCL (64 x 64 steps per cell) repeats the painted texture size, as numbered in SIZES. Steps 0..7 are those
+of Terrain3D's control map; 8 is never written.
+"exact_metres" in the manifest: "metres" of a material means the same in Godot as in the editor. Without it
+Terrain3D draws the two strongest textures of a place twice as large.
+Objects that are scenes of a Godot project (res://...) are listed in PROP as well, for importers.
 """
 import json
 import os
@@ -38,6 +46,8 @@ PLAIN = {1: (b'LAYR', '<u4', (4,)), 16: (b'FLAG', 'u1', (64, 64)), 27: (b'CLUT',
          28: (b'ZONE', '<u4', (4,)), 6: (b'ENVI', '<u4', (2, 2, 4))}
 ENV_WEIGHT_BIT = 7                # second half of ENVI: uint8 weights, stored as block 'ENVW'
 KNOWN.add(b'ENVW')
+KNOWN |= {b'PROP', b'WATR', b'WATL', b'TSCL'}
+SIZE_CHUNK = 'LCST'               # the editor's own chunk: painted texture size, 1024 x 1024 steps of the whole tile
 
 
 # ---------------------------------------------------------------- container
@@ -138,6 +148,134 @@ def decode_weights(block17, block18):
     return (w * 255 + 0.5).astype(np.uint8)
 
 
+# ---------------------------------------------------------------- objects
+
+def area_props(payload):
+    """The records of a pORP chunk with parents resolved: [id, model, position, quaternion xyzw, scale, tint]"""
+    count, = struct.unpack_from('<I', payload, 0)
+    records = []
+    for i in range(count):
+        at = 4 + i * 104
+        ident, parent = struct.unpack_from('<2I', payload, at)
+        name, = struct.unpack_from('<I', payload, at + 20)
+        scale, = struct.unpack_from('<f', payload, at + 28)
+        turn = np.array(struct.unpack_from('<4f', payload, at + 32), np.float64)
+        length = np.linalg.norm(turn)
+        turn = turn / length if length > 0.01 else np.array([0.0, 0, 0, 1])
+        place = np.array(struct.unpack_from('<3f', payload, at + 48), np.float64)
+        tint, = struct.unpack_from('<I', payload, at + 80)
+        end = name
+        while name and end + 1 < len(payload) and payload[end:end + 2] != b'\0\0':
+            end += 2
+        records.append([ident, payload[name:end].decode('utf-16-le', 'replace') if name else '', place, turn, scale, tint, parent])
+    by_id = {p[0]: p for p in records}
+
+    def times(a, b):
+        v = a[3] * b[:3] + b[3] * a[:3] + np.cross(a[:3], b[:3])
+        return np.append(v, a[3] * b[3] - a[:3] @ b[:3])
+
+    out = []
+    for ident, model, place, turn, scale, tint, parent in records:
+        for _ in range(16):                                      # also ends a cycle in damaged data
+            above = by_id.get(parent) if parent else None
+            if above is None:
+                break
+            _i, _m, origin, about, size, _t, parent = above
+            moved = place * size
+            place = origin + moved + 2 * np.cross(about[:3], np.cross(about[:3], moved) + about[3] * moved)
+            turn, scale = times(about, turn), scale * size
+        out.append([ident, model, place, turn, scale, tint])
+    return out
+
+
+def own_objects(area_chunks, tile, before=(), uids=None):
+    """PROP: the objects of the project's own scenes. Places are metres from the tile's corner (low x, low z).
+    `before` is the last list: an object keeps its id for good, whatever the .area calls it."""
+    objects, found = [], []
+    for name, _size, data, _pos in area_chunks:
+        if name == 'pORP':
+            found += [p for p in area_props(data) if p[1].startswith('res://')]
+    corner = np.array([(tile[0] - 64) * 512.0, 0.0, (tile[1] - 64) * 512.0])
+    for ident, model, place, turn, scale, tint in found:
+        entry = {'area': ident, 'asset': model, 'position': [round(float(v), 4) for v in place - corner],
+                 'rotation': [round(float(v), 6) for v in turn], 'scale': [round(float(scale), 5)] * 3}
+        if (uids or {}).get(model):
+            entry['uid'] = uids[model]
+        if tint & 0xFFFFFF != 0x7F7F7F:
+            entry['tint'] = '#%06x' % (tint & 0xFFFFFF)
+        objects.append(entry)
+
+    # The same object first by what it is and where it stands, then by the .area's id (it was moved).
+    free = list(before)
+    for same in (lambda a, b: all(a[k] == b[k] for k in ('asset', 'position', 'rotation', 'scale')),
+                 lambda a, b: a['asset'] == b['asset'] and a['area'] == b.get('area')):
+        for entry in objects:
+            old = None if 'id' in entry else next((o for o in free if same(entry, o)), None)
+            if old:
+                free.remove(old)
+                entry['id'] = old['id']
+                if 'uid' in old:
+                    entry.setdefault('uid', old['uid'])
+    number = max([o['id'] for o in before], default=0)
+    for entry in objects:
+        if 'id' not in entry:
+            number += 1
+            entry['id'] = number
+    return objects
+
+
+# ---------------------------------------------------------------- water
+
+LAKE, RIVER, SWAMP, LAVA = 2, 3, 4, 5                            # 1 is the sea: a lake at the manifest's sea level
+WATER_KIND = {2: RIVER, 3: RIVER, 4: LAVA, 6: SWAMP}             # first word of a surface; everything else is a lake
+
+
+def cell_water(chunks):
+    """What the water sub chunks of a cell cover: (16, 16) kinds of the 2 m squares and (17, 17) levels at
+    their corners (NaN = dry), or None. Later surfaces lie over earlier ones."""
+    kinds, levels = np.zeros((16, 16), 'u1'), np.full((17, 17), np.nan, '<f4')
+    for data in chunks:
+        count, = struct.unpack_from('<I', data, 0)
+        at = 4
+        for _ in range(count):
+            if at + 80 > len(data):
+                break
+            kind, = struct.unpack_from('<I', data, at)
+            n_index, n_vertex = struct.unpack_from('<2I', data, at + 64)
+            at += 80
+            if at + n_index * 4 + n_vertex * 72 > len(data):
+                break
+            index = np.frombuffer(data, '<u4', n_index, at).reshape(-1, 3)
+            at += n_index * 4
+            vertex = np.frombuffer(data, 'u1', n_vertex * 72, at).reshape(-1, 72)[:, :12].copy().view('<f4')
+            at += n_vertex * 72
+            if not n_index or index.max() >= n_vertex:
+                continue
+            low = np.floor((vertex[:, [0, 2]].min(0) + vertex[:, [0, 2]].max(0)) / 64) * 32
+            a, b, c = (vertex[index[:, i]].astype(np.float64) for i in range(3))
+            flat = [v[:, [0, 2]] - low for v in (a, b, c)]
+            cross = lambda o, p, q: (p[..., 0] - o[..., 0]) * (q[..., 1] - o[..., 1]) - (p[..., 1] - o[..., 1]) * (q[..., 0] - o[..., 0])
+            whole = cross(*flat)
+            solid = np.abs(whole) > 1e-6
+            flat, heights, whole = [f[solid][:, None] for f in flat], np.stack([v[solid, 1] for v in (a, b, c)], -1), whole[solid, None]
+
+            def hit(side, shift):
+                steps = np.arange(side) * 2.0 + shift
+                p = np.stack(np.meshgrid(steps, steps), -1).reshape(1, -1, 2)
+                share = np.stack([cross(p, flat[1], flat[2]), cross(flat[0], p, flat[2]), cross(flat[0], flat[1], p)], -1) / whole[..., None]
+                inside = (share > -1e-3).all(-1)
+                first = inside.argmax(0)
+                some = inside.any(0)
+                height = (share[first, np.arange(p.shape[1])] * heights[first]).sum(-1)
+                return some.reshape(side, side), height.reshape(side, side)
+
+            covered, _ = hit(16, 1.0)
+            kinds[covered] = WATER_KIND.get(kind, LAKE)
+            some, height = hit(17, 0.0)
+            levels[some] = height[some]
+    return (kinds, levels) if kinds.any() else None
+
+
 # ---------------------------------------------------------------- .area -> .ParaT
 
 def tile_of(path):
@@ -145,7 +283,25 @@ def tile_of(path):
     return (int(m.group(2), 16), int(m.group(1), 16)) if m else (0, 0)
 
 
-def import_area(src, dst):
+# How many times as large each step draws the textures; the same list is in texture_size.rs
+SIZES = (1, 1.25, 1 / .6, 2.5, 5, .625, 1 / 1.4, 1 / 1.2, 1, .25, .35, .5, 2, 3.5, 7, 10)
+
+
+def size_step(size):
+    """the step that draws nearest to `size` times as large; numbers or arrays"""
+    steps = np.array([s for s in range(16) if s != 8], 'u1')
+    off = np.abs(np.log(np.asarray(size, float))[..., None] - np.log(np.array(SIZES)[steps]))
+    return steps[off.argmin(-1)]
+
+
+def size_cells(steps):
+    """the cells of a tile's 1024 x 1024 size steps that hold any"""
+    cells = steps.reshape(16, 64, 16, 64).transpose(0, 2, 1, 3).reshape(256, 64, 64)
+    used = [int(i) for i in np.flatnonzero(cells.any(axis=(1, 2)))]
+    return used, [cells[i] for i in used]
+
+
+def import_area(src, dst, before=(), uids=None):
     b = open(src, 'rb').read()
     area = read_area(b)
     if area['compressed']:
@@ -168,6 +324,10 @@ def import_area(src, dst):
     for name, _size, data, _pos in area['chunks']:
         if name != 'KNHC':
             meta['chunks'].append([name, keep(data)])
+            if name == SIZE_CHUNK and len(data) == 1024 * 1024:
+                cells, arrays = size_cells(np.frombuffer(data, 'u1').reshape(1024, 1024))
+                if cells:
+                    rasters[b'TSCL'] = (cells, arrays)
             continue
         meta['chunks'].append([name, None])
         for idx, flags, cell in read_chnk(data):
@@ -185,6 +345,10 @@ def import_area(src, dst):
                     add(b'ENVW', idx, np.frombuffer(blob, 'u1'))
                 else:
                     entry['raw'][bit] = keep(blob)
+            water = cell_water([d for c, d in subs if c == 'GtAW'])
+            if water:
+                add(b'WATR', idx, water[0])
+                add(b'WATL', idx, water[1])
             if 17 in blocks:
                 add(b'WGHT', idx, decode_weights(blocks[17], blocks.get(18)))
             if 13 in blocks:
@@ -196,6 +360,9 @@ def import_area(src, dst):
     for bid, (cells, arrays) in rasters.items():
         blocks[bid] = (pack_raster(cells, arrays), 0)
     blocks[b'WSRW'] = (bytes(raw), REQUIRED)
+    objects = own_objects(area['chunks'], tile_of(src), before, uids)
+    if objects:
+        blocks[b'PROP'] = (json.dumps(objects, separators=(',', ':')).encode(), 0)
     write_parat(dst, blocks, tile_of(src))
 
 
@@ -318,15 +485,67 @@ def open_work(src):
     return area
 
 
+def open_map(folder):
+    """Working .area files of every tile of a map folder, or of a plain folder of tiles."""
+    from concurrent.futures import ProcessPoolExecutor
+    tiles = os.path.join(folder, 'tiles') if os.path.isfile(os.path.join(folder, MANIFEST)) else folder
+    files = sorted(os.path.join(tiles, f) for f in os.listdir(tiles) if f.lower().endswith('.parat'))
+    if not files:
+        raise ValueError('%s holds no .parat tiles' % tiles)
+    seen = {}
+    for file in files:
+        with open(file, 'rb') as f:
+            head = f.read(HEAD.size)
+        if len(head) < HEAD.size or head[:4] != MAGIC:
+            raise ValueError('%s is not a .ParaT file' % file)
+        spot = HEAD.unpack(head)[3:5]
+        if spot in seen:
+            raise ValueError('%s and %s lie on the same spot (%d, %d)' % ((seen[spot], os.path.basename(file)) + spot))
+        seen[spot] = os.path.basename(file)
+    if len(files) < 4:
+        return [open_work(f) for f in files]
+    with ProcessPoolExecutor(min(6, os.cpu_count() or 1, len(files))) as pool:
+        return list(pool.map(open_work, files))
+
+
+def set_sizes(path, steps):
+    """Paint the texture size of a whole tile: 1024 x 1024 steps, row by row, 0.5 m each."""
+    steps = np.ascontiguousarray(steps, 'u1')
+    if steps.shape != (1024, 1024) or steps.max() > 15 or (steps == 8).any():
+        raise ValueError('1024 x 1024 steps of 0..15 without 8 are needed')
+    tile, blocks = read_parat(path)
+    meta, raw = json.loads(blocks[b'META'][0]), blocks[b'WSRW'][0]
+    old = [ref for name, ref in meta['chunks'] if name == SIZE_CHUNK]
+    if old:
+        raw = raw[:old[0][0]] + steps.tobytes() + raw[sum(old[0]):]
+    else:
+        meta['chunks'].append([SIZE_CHUNK, [len(raw), steps.size]])
+        raw = raw + steps.tobytes()
+    blocks[b'META'] = (json.dumps(meta, separators=(',', ':')).encode(), REQUIRED)
+    blocks[b'WSRW'] = (raw, REQUIRED)
+    cells, arrays = size_cells(steps)
+    blocks.pop(b'TSCL', None)
+    if cells:
+        blocks[b'TSCL'] = (pack_raster(cells, arrays), 0)
+    write_parat(path + '.tmp', blocks, tile)
+    os.replace(path + '.tmp', path)
+
+
 def update(area, dst):
-    """Write a saved .area into a .parat, keeping blocks only the .parat knows about."""
-    extra = {}
+    """Write a saved .area into a .parat, keeping blocks only the .parat knows about.
+    <area>.scenes (path, tab, uid) names the scenes' Godot ids, which survive a renamed file."""
+    extra, before, uids = {}, [], {}
+    if os.path.isfile(area + '.scenes'):
+        with open(area + '.scenes', encoding='utf-8') as f:
+            uids = dict(line.rstrip('\n').split('\t', 1) for line in f if '\t' in line)
     if os.path.isfile(dst):
-        extra = {k: v for k, v in read_parat(dst)[1].items() if k not in KNOWN}
+        old = read_parat(dst)[1]
+        extra = {k: v for k, v in old.items() if k not in KNOWN}
+        before = json.loads(old[b'PROP'][0]) if b'PROP' in old else []
         if not os.path.exists(dst + '.bak'):
             shutil.copyfile(dst, dst + '.bak')
     tmp = dst + '.tmp'
-    import_area(area, tmp)
+    import_area(area, tmp, before, uids)
     if extra:
         tile, blocks = read_parat(tmp)
         blocks.update(extra)
@@ -357,7 +576,7 @@ def new_map(folder):
         raise ValueError('%s already is a map folder' % folder)
     for sub in ('tiles', 'Textures', 'Clutter', 'Props'):
         os.makedirs(os.path.join(folder, sub), exist_ok=True)
-    write_manifest(folder, {'name': os.path.basename(os.path.abspath(folder)), 'version': 1, 'materials': {}})
+    write_manifest(folder, {'name': os.path.basename(os.path.abspath(folder)), 'version': 1, 'exact_metres': True, 'materials': {}})
     ignore = os.path.join(folder, '.gitignore')
     if not os.path.exists(ignore):
         with open(ignore, 'w', encoding='utf-8') as f:
@@ -445,14 +664,14 @@ def add_material(folder, albedo, normal=None, metres=4.0, name=None):
 
 def material_lines(folder):
     """id, albedo, normal, metres, height scale, height offset, name, roughness, surface, height map,
-    roughness map - tab separated, for the editor"""
+    roughness map, plant sets (JSON) - tab separated, for the editor"""
     scan_textures(folder)
     for key, m in read_manifest(folder)['materials'].items():
         full = lambda rel: os.path.abspath(os.path.join(folder, rel)) if rel else ''
         yield '\t'.join([key, full(m.get('albedo')), full(m.get('normal')), str(m.get('metres', 4.0)),
                          str(m.get('height_scale', 1.0)), str(m.get('height_offset', 0.0)), m.get('name', key),
                          str(m.get('roughness', 0.8)), m.get('surface', ''), full(m.get('height')),
-                         full(m.get('roughness_map'))])
+                         full(m.get('roughness_map')), json.dumps(m.get('clutter', []), separators=(',', ':'))])
 
 
 SURFACES = ('', 'cloth', 'grass', 'ice', 'metal', 'mud', 'sand', 'snow', 'stone', 'water', 'wood')
@@ -470,6 +689,45 @@ def set_material(folder, number, metres, height_scale, height_offset, roughness,
             raise ValueError('%s must be between %g and %g' % (key, low, high))
         entry[key] = round(value, 4)
     entry['surface'] = surface
+    write_manifest(folder, manifest)
+
+
+def set_clutter(folder, number, text):
+    """The four plant sets of a material: a JSON list of up to four sets, null for an empty one. A set is
+    {density (tries per 32 m cell), max_slope (degrees, 0 = any), plants: [{asset, uid?, weight, min_scale,
+    max_scale, align}]}"""
+    def within(value, low, high, name):
+        value = float(value)
+        if not low <= value <= high:
+            raise ValueError('%s must be between %g and %g' % (name, low, high))
+        return round(value, 4)
+
+    sets = []
+    for entry in json.loads(text)[:4]:
+        plants = []
+        if len((entry or {}).get('plants', [])) > 6:
+            raise ValueError('a set can hold 6 plants')
+        for p in (entry or {}).get('plants', []):
+            if not str(p['asset']).startswith('res://'):
+                raise ValueError('plants must be scenes of the Godot project')
+            low, high = within(p.get('min_scale', 0.8), 0.01, 20, 'scale'), within(p.get('max_scale', 1.2), 0.01, 20, 'scale')
+            plant = {'asset': p['asset'], 'weight': within(p.get('weight', 1), 0, 1000, 'share'),
+                     'min_scale': min(low, high), 'max_scale': max(low, high), 'align': bool(p.get('align'))}
+            if p.get('uid'):
+                plant['uid'] = p['uid']
+            if p.get('shadows'):
+                plant['shadows'] = True
+            plants.append(plant)
+        sets.append({'density': within(entry.get('density', 100), 0, 8000, 'density'),
+                     'max_slope': within(entry.get('max_slope', 45), 0, 90, 'slope'), 'plants': plants} if plants else None)
+        if sets[-1] and 'min_layer_weight' in entry:
+            sets[-1]['min_layer_weight'] = within(entry['min_layer_weight'], 0, 1, 'share of the ground')
+    manifest = read_manifest(folder)
+    entry = manifest['materials'][str(number)]
+    if any(sets):
+        entry['clutter'] = sets
+    else:
+        entry.pop('clutter', None)
     write_manifest(folder, manifest)
 
 
@@ -532,6 +790,16 @@ if __name__ == '__main__':
         try:
             print(open_work(args[1]))
         except (OSError, ValueError) as ex:
+            sys.exit(str(ex))
+    elif len(args) == 2 and args[0] == 'openmap':
+        try:
+            print('\n'.join(open_map(args[1])))
+        except (OSError, ValueError) as ex:
+            sys.exit(str(ex))
+    elif len(args) == 4 and args[0] == 'setclutter':
+        try:
+            set_clutter(*args[1:])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
             sys.exit(str(ex))
     elif len(args) == 3 and args[0] == 'update':
         try:

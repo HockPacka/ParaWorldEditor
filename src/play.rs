@@ -42,6 +42,12 @@ pub fn send_chat(line: &str) -> Result<String, String> {
 static SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static SYNCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a background sync runs, and how many have ended.
+pub fn syncing() -> bool { SYNCING.load(std::sync::atomic::Ordering::SeqCst) }
+pub fn syncs() -> usize { SYNCS.load(std::sync::atomic::Ordering::SeqCst) }
+
 /// After a save: new maps become worlds, terrain and tables go to the server, and the
 /// client archive is packed (not while the game runs; Play does it then). Runs in the
 /// background; `sync_result` tells how it went.
@@ -79,6 +85,7 @@ pub fn sync_in_background() {
             Err(e) => format!("Sync not started (python?): {e}"),
         };
         *SYNC.lock().unwrap() = Some(text);
+        SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         SYNCING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }

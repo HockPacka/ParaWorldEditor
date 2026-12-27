@@ -25,19 +25,22 @@ pub struct Spawn {
     pub faction: u32,
     /// The client's look, used like `faction`.
     pub display: u32,
+    pub outfit: u32,
+    /// The entity type, used like `faction`.
+    pub kind: u32,
 }
 
 fn insert(s: &Spawn) -> String {
     let [x, y, z] = s.position;
-    let Spawn { world, creature, area, yaw, level, faction, display, .. } = *s;
+    let Spawn { world, creature, area, yaw, level, faction, display, outfit, kind, .. } = *s;
     let health = level * 200;
     format!(
         "set @id := (select greatest(coalesce(max(id),0)+1,{OWN_IDS}) from entity);\
          set @t := (select id from entity where creature={creature} and id<{OWN_IDS} \
              order by world={world} desc, id limit 1);\
          insert into entity (id,type,creature,world,area,x,y,z,rx,ry,rz,displayinfo,outfitinfo,faction1,faction2) \
-             select @id,coalesce(t.type,0),{creature},{world},{area},{x},{y},{z},{yaw},0,0,\
-             coalesce(t.displayinfo,{display}),coalesce(t.outfitinfo,0),coalesce(t.faction1,{faction}),\
+             select @id,coalesce(t.type,{kind}),{creature},{world},{area},{x},{y},{z},{yaw},0,0,\
+             coalesce(t.displayinfo,{display}),coalesce(t.outfitinfo,{outfit}),coalesce(t.faction1,{faction}),\
              coalesce(t.faction2,{faction}) from (select 1) one left join entity t on t.id=@t;\
          insert into entity_stats (id,stat,value) select @id,stat,value from entity_stats where id=@t;\
          insert ignore into entity_stats (id,stat,value) values (@id,{STAT_HEALTH},{health}),\
@@ -129,7 +132,7 @@ mod tests {
         let Server::NexusForever(database) = Server::find().unwrap() else { panic!("no NexusForever") };
         for creature in [312, 4_000_000] {
             let spawn = Spawn { world: 51, creature, area: 21, position: [1.5, -2.0, 3.0],
-                yaw: 1.0, level: 7, faction: 171, display: 0 };
+                yaw: 1.0, level: 7, faction: 171, display: 0, outfit: 0, kind: 0 };
             let sql = format!("start transaction;{}{}{}select type,faction1,x,rx,displayinfo from entity \
                 where id=@id;select stat,value from entity_stats where id=@id order by stat;rollback;",
                 insert(&spawn), moved(1, 21, [0.0; 3], [0.0; 3]).replace("id=1", "id=@id"),

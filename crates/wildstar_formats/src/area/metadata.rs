@@ -620,3 +620,15 @@ mod tests {
         assert_eq!(area.prop_placements().unwrap().len(),0);
     }
 }
+
+/// Only the props of an AREA file: a scan over many tiles needs no ground.
+pub fn props_in(bytes:&[u8])->Result<Vec<AreaProp>,String>{
+    let mut found=Vec::new();
+    let mut at=8usize;
+    while let Some(size)=u32_at(bytes,at+4){
+        let data=bytes.get(at+8..at+8+size as usize).ok_or("AREA: chunk exceeds file")?;
+        if &bytes[at..at+4]==b"pORP"{found.extend(decode_props(data)?);}
+        at+=8+size as usize;
+    }
+    Ok(found)
+}

@@ -9,6 +9,8 @@ use bevy_egui::egui;
 
 const EVERY: Duration = Duration::from_secs(60);
 const LIST: &str = "tiles.txt";
+/// How long discarded work can still be found.
+const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// A composed tile: the AREA it was loaded from, its bytes and what changed.
 pub type Tile = (PathBuf, Vec<u8>, String);
@@ -78,8 +80,28 @@ fn restore(folder: &Path, files: &[(PathBuf, PathBuf)]) -> Result<usize, String>
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::copy(copy, target).map_err(|e| e.to_string())?;
+        // The working copy of a .ParaT tile is made anew when the map is opened.
+        if let Some(parat) = crate::parat::linked(target) { crate::parat::save(target, &parat)?; }
     }
     Ok(files.len())
+}
+
+/// Put a recovery nobody wants aside, so that a wrong click loses nothing, and
+/// remove those put aside long ago. Returns where it lies now.
+fn put_aside(folder: &Path, files: &[(PathBuf, PathBuf)]) -> Result<PathBuf, String> {
+    let all = folder.join("discarded");
+    for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age > KEPT) && old.path().join(LIST).is_file() { let _ = std::fs::remove_dir_all(old.path()); }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let place = all.join(now.to_string());
+    std::fs::create_dir_all(&place).map_err(|e| e.to_string())?;
+    for (copy, _) in files {
+        std::fs::rename(copy, place.join(copy.file_name().ok_or("no file name")?)).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(folder.join(LIST), place.join(LIST)).map_err(|e| e.to_string())?;
+    Ok(place)
 }
 
 impl Autosave {
@@ -133,7 +155,7 @@ impl Autosave {
                 for (_, target) in files {
                     ui.small(target.display().to_string());
                 }
-                ui.label("Restore writes them into these files. The old files are kept.");
+                ui.label("Restore writes them into these files. The old files are kept. Discarded work is kept for 14 days.");
                 ui.horizontal(|ui| {
                     if ui.button("Restore").clicked() { choice = Some(true); }
                     if ui.button("Discard").clicked() { choice = Some(false); }
@@ -147,7 +169,11 @@ impl Autosave {
                 Err(error) => return Some(format!("Restore failed: {error}")),
             }
         } else {
-            "Unsaved work discarded".into()
+            match put_aside(&folder, files) {
+                Ok(place) => format!("Unsaved work discarded. It is kept for 14 days in {}", place.display()),
+                // The offer stays: rather ask again than lose it.
+                Err(error) => return Some(format!("Not discarded: {error}")),
+            }
         };
         let _ = std::fs::remove_file(folder.join(LIST));
         self.offer = None;
@@ -173,6 +199,18 @@ mod tests {
         assert_eq!(restore(&recovery, &files).unwrap(), 1);
         assert_eq!(std::fs::read(game.join("T.4040.area")).unwrap(), b"new");
         assert_eq!(std::fs::read(recovery.join("before").join("0-T.4040.area")).unwrap(), b"old");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn discarded_work_is_put_aside_whole() {
+        let base = std::env::temp_dir().join(format!("paraworld-discard-{}", std::process::id()));
+        let tiles = vec![(PathBuf::from("Map/T/T.4040.area"), b"new".to_vec(), "1 point".to_string())];
+        write(&base, &tiles, &|_| Some(base.join("T.4040.area"))).unwrap();
+        let place = put_aside(&base, &read(&base)).unwrap();
+        assert!(read(&base).is_empty(), "it is not offered again");
+        assert_eq!(std::fs::read(place.join("0-T.4040.area")).unwrap(), b"new");
+        assert_eq!(read(&place).len(), 1, "and can be offered from there");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

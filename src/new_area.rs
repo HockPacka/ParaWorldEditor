@@ -95,7 +95,7 @@ impl Options {
         let sky=Some(self.sky_id).filter(|&s|s!=0);
         if zone.is_some()||sky.is_some(){
             let all:std::collections::BTreeMap<usize,CellAssign>=
-                (0..256).map(|i|(i,CellAssign{zone,sky})).collect();
+                (0..256).map(|i|(i,CellAssign{zone,sky,..Default::default()})).collect();
             bytes=RawArea::from_bytes(bytes)?.with_zone_sky(&all)?;
         }
         let decoded=RawArea::from_bytes(bytes.clone())?;
@@ -251,7 +251,7 @@ pub fn show(ctx:&egui::Context,open:&mut bool,options:&mut Options,
     None
 }
 /// Check the grid first, then make the zone (a zone row must not be left behind by a map that fails).
-fn prepare_zone(options:&mut Options,index:Option<&wildstar_formats::assets::AssetIndex>)->Result<(),String>{
+pub(crate) fn prepare_zone(options:&mut Options,index:Option<&wildstar_formats::assets::AssetIndex>)->Result<(),String>{
     let paths=options.grid()?;
     if let Some(found)=paths.iter().find(|p|p.exists()){
         return Err(format!("AREA already exists: {}",found.display()));

@@ -46,11 +46,8 @@ fn greybox_layer() -> WorldLayer {
 }
 
 pub fn decode_layers(index: &AssetIndex) -> Result<HashMap<u32, WorldLayer>, String> {
-    let path = index
-        .resolve("DB/WorldLayer.tbl")
-        .or_else(|| index.find_name("WorldLayer.tbl").into_iter().next())
-        .ok_or("WorldLayer.tbl missing in ClientData or ClientDataEN")?;
-    let tbl = Table::read_file(&path.path)?;
+    // A table in the game folder wins: it may hold textures of its own rows.
+    let tbl = Table::read_file(&crate::clutter_native::table_path(index, "WorldLayer.tbl")?)?;
     let mut layers = world_layers(&tbl)?;
     layers.extend(crate::own_materials::layers().into_iter().map(|l| (l.id, l)));
     Ok(layers)
@@ -372,6 +369,31 @@ fn grey_image() -> RgbaImage {
     RgbaImage { width: 8, height: 8, rgba: [150, 150, 150, 255].repeat(64) }
 }
 
+/// Weights and tint of a tile as painting needs them, without its textures.
+pub(crate) fn authored(area: &RawArea) -> (Vec<u8>, Vec<u8>) {
+    const MAP: usize = SPLAT_MAP_SIDE;
+    let (mut weight_px, mut tint_px) = (vec![0u8; MAP * MAP * 4], vec![128u8; MAP * MAP * 4]);
+    let sizes = crate::texture_size::read(area);
+    for (cell_index, cell) in area.cells.iter().enumerate() {
+        let Some(cell) = cell.as_ref() else { continue };
+        let ids = cell.layers().unwrap_or([0; 4]);
+        let (cx, cz) = (cell_index % CELLS_PER_SIDE, cell_index / CELLS_PER_SIDE);
+        for z in 0..SPLAT_CELL_SAMPLES {
+            for x in 0..SPLAT_CELL_SAMPLES {
+                let w = weights(cell, x, z);
+                let p = ((cz * SPLAT_CELL_SAMPLES + z) * MAP + cx * SPLAT_CELL_SAMPLES + x) * 4;
+                for i in 0..4 {
+                    if ids[i] != 0 { weight_px[p + i] = (w[i] * 255.0).round() as u8; }
+                }
+                if let Some(rgb) = cell.terrain_color(x, z) { tint_px[p..p + 3].copy_from_slice(&rgb); }
+                tint_px[p + 3] = crate::texture_size::with(cell.bc2_color_alpha(x, z).unwrap_or(0),
+                    crate::texture_size::at(sizes, cell_index, x, z));
+            }
+        }
+    }
+    (weight_px, tint_px)
+}
+
 /// Texture arrays, per-cell layer indices, weight map and macro tint for the runtime splat shader.
 fn build_splat(
     area: &RawArea,
@@ -407,6 +429,7 @@ fn build_splat(
     let mut weight_px = vec![0u8; MAP * MAP * 4];
     let mut render_px = vec![0u8; MAP * MAP * 8];
     let mut tint_px = vec![128u8; MAP * MAP * 4];
+    let sizes = crate::texture_size::read(area);
     let mut cell_px = vec![NO_LAYER; CELLS_PER_SIDE * CELLS_PER_SIDE * 4];
     for (cell_index, cell) in area.cells.iter().enumerate() {
         let Some(cell) = cell.as_ref() else { continue };
@@ -433,9 +456,10 @@ fn build_splat(
                 if let Some(rgb) = cell.terrain_color(x, z) {
                     tint_px[p..p + 3].copy_from_slice(&rgb);
                 }
-                // Keep the native BC2 alpha byte for debug view only.
-                // It is never interpreted as terrain opacity.
-                tint_px[p + 3] = cell.bc2_color_alpha(x,z).unwrap_or(0);
+                // The native BC2 alpha for the debug view (never terrain opacity),
+                // with the painted texture size in its lower half.
+                tint_px[p + 3] = crate::texture_size::with(cell.bc2_color_alpha(x,z).unwrap_or(0),
+                    crate::texture_size::at(sizes, cell_index, x, z));
             }
         }
     }

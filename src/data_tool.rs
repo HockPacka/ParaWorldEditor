@@ -93,10 +93,15 @@ fn swap(edits: &mut TerrainData, data: &TerrainData, area: Option<&RawArea>) -> 
     before
 }
 
-/// `area` with holes and marks. They are written into the bytes of its file,
-/// so whatever was painted since then in memory is carried over.
+/// `area` with holes and marks.
 fn patched(area: &RawArea, data: &TerrainData) -> Result<RawArea, String> {
-    let mut new = RawArea::from_bytes(area.with_terrain_data(data)?)?;
+    reread(area, area.with_terrain_data(data)?)
+}
+
+/// `area` after a change that was written into the bytes of its file: whatever
+/// was painted since then in memory, such as the textures of a cell, is carried over.
+pub fn reread(area: &RawArea, bytes: Vec<u8>) -> Result<RawArea, String> {
+    let mut new = RawArea::from_bytes(bytes)?;
     let file = RawArea::from_bytes(area.original.clone())?;
     for ((new, now), file) in new.cells.iter_mut().zip(&area.cells).zip(&file.cells) {
         let (Some(new), Some(now), Some(file)) = (new, now, file) else { continue };
@@ -209,21 +214,134 @@ impl DataTool {
         }
     }
 
+    /// The data of all loaded tiles, for reading many places.
+    pub fn reader<'a>(&'a self, streaming: &'a WorldStreaming, loaded: &'a LoadedArea, edit: &'a TerrainEdit) -> Reader<'a> {
+        Reader { tiles: tiles(streaming, loaded, edit).into_iter()
+            .map(|(path, centre, area)| (centre - Vec2::splat(256.0), area, self.edits.get(path))).collect(), last: 0.into() }
+    }
+
+    /// Give every texel in the range the zone that `zone_at` names, as one undo
+    /// step. A cell where more than four zones meet keeps the largest; returns
+    /// whether something changed, and how many such cells there are.
+    pub fn lay_zones(&mut self, streaming: &WorldStreaming, loaded: &LoadedArea, edit: &TerrainEdit,
+        (low, high): (Vec2, Vec2), zone_at: &dyn Fn(Vec2) -> Option<u32>) -> (bool, usize) {
+        self.end_stroke();
+        let (mut changed, mut full) = (false, 0);
+        for (path, centre, area) in tiles(streaming, loaded, edit) {
+            let corner = centre - Vec2::splat(256.0);
+            let edits = self.edits.get(path);
+            let mut data = TerrainData::default();
+            for cell in 0..256 {
+                let start = corner + Vec2::new((cell % 16) as f32, (cell / 16) as f32) * 32.0;
+                if start.cmpgt(high).any() || (start + 32.0).cmplt(low).any() { continue; }
+                let Some(raw) = area.cells[cell].as_ref() else { continue };
+                let texel = |n: usize| (cell / 16 * 64 + n / 64) * TEXELS + cell % 16 * 64 + n % 64;
+                let ids = edits.and_then(|e| e.zones.get(&cell).copied()).or_else(|| raw.zones()).unwrap_or([0; 4]);
+                let slots: Vec<usize> = (0..4096).map(|n| {
+                    let base = raw.zone_flag(n % 64, n / 64).unwrap_or(0);
+                    let flag = edits.and_then(|e| e.texels.get(&texel(n))).map_or(base, |&(mask, v)| base & !mask | v & mask);
+                    ((flag & ZONE_SLOT) >> 3) as usize
+                }).collect();
+                let wanted: Vec<Option<u32>> = (0..4096).map(|n| zone_at(start + Vec2::new((n % 64) as f32 + 0.5, (n / 64) as f32 + 0.5) * 0.5)
+                    .filter(|&id| id != 0)).collect();
+                if wanted.iter().zip(&slots).all(|(w, s)| w.is_none_or(|w| w == ids[*s])) { continue; }
+                let mut counts: Vec<(u32, usize)> = Vec::new();
+                for (want, slot) in wanted.iter().zip(&slots) {
+                    let id = want.unwrap_or(ids[*slot]);
+                    match counts.iter_mut().find(|c| c.0 == id) { Some(c) => c.1 += 1, None => counts.push((id, 1)) }
+                }
+                counts.sort_by_key(|c| (std::cmp::Reverse(c.1), c.0));
+                if counts.len() > 4 { full += 1; counts.truncate(4); }
+                // Zones keep their slot, new ones take an empty one first.
+                let kept = |id: u32| counts.iter().any(|c| c.0 == id);
+                let mut after = ids;
+                let mut open: Vec<usize> = (0..4).filter(|&i| !kept(ids[i]) || ids[..i].contains(&ids[i])).collect();
+                open.sort_by_key(|&i| (ids[i] != 0, i == 0));
+                let mut open = open.into_iter();
+                for &(id, _) in &counts {
+                    if ids.contains(&id) { continue; }
+                    if let Some(slot) = open.next() { after[slot] = id; }
+                }
+                let slot_of = |id: u32, now: usize| if after[now] == id { Some(now) } else { after.iter().position(|&a| a == id) };
+                let rest = after.iter().position(|&a| a == counts[0].0).unwrap_or(0);
+                if after != ids || raw.zones().is_none() { data.zones.insert(cell, after); }
+                for (n, (want, &now)) in wanted.iter().zip(&slots).enumerate() {
+                    let slot = slot_of(want.unwrap_or(ids[now]), now).or_else(|| slot_of(ids[now], now)).unwrap_or(rest);
+                    if slot != now { data.texels.insert(texel(n), (ZONE_SLOT, (slot as u8) << 3)); }
+                }
+            }
+            if data.zones.is_empty() && data.texels.is_empty() { continue; }
+            changed = true;
+            let before = swap(self.edits.entry(path.to_owned()).or_default(), &data, Some(area));
+            let stroke = self.stroke.entry(path.to_owned()).or_default();
+            stroke.texels.extend(before.texels);
+            stroke.zones.extend(before.zones);
+            self.stale.insert(path.to_owned());
+            self.serial += 1;
+        }
+        self.end_stroke();
+        (changed, full)
+    }
+
     /// Whether the ground is a hole here, and its road and clutter marks.
     pub fn sample(&self, streaming: &WorldStreaming, loaded: &LoadedArea, edit: &TerrainEdit, at: Vec2)
         -> Option<(bool, u8)> {
+        let reader = self.reader(streaming, loaded, edit);
+        Some((reader.hole(at)?, reader.marks_and_zone(at)?.0))
+    }
+
+    /// Give all samples in `points` (2 m grid) the zone, as one undo step. Returns the
+    /// square metres it covers and the cells that already hold four zones.
+    pub fn lay_zone(&mut self, streaming: &WorldStreaming, loaded: &LoadedArea, edit: &TerrainEdit,
+        zone: u32, points: &HashSet<crate::area_ops::Key>) -> (usize, usize) {
+        self.end_stroke();
+        let Some((low, high)) = crate::area_ops::bounds(points) else { return (0, 0) };
+        let (low, high) = (crate::area_ops::world(low) - 1.0, crate::area_ops::world(high) + 1.0);
+        let (mut covered, mut full) = (0, 0);
         for (path, centre, area) in tiles(streaming, loaded, edit) {
-            let local = at - (centre - Vec2::splat(256.0));
-            if local.min_element() < 0.0 || local.max_element() >= 512.0 { continue; }
-            let vertex = (local.y / 2.0).round() as usize * VERTICES + (local.x / 2.0).round() as usize;
-            let texel = (local.y * 2.0) as usize * TEXELS + (local.x * 2.0) as usize;
+            let corner = centre - Vec2::splat(256.0);
             let edits = self.edits.get(path);
-            let hole = edits.and_then(|e| e.holes.get(&vertex).copied()).unwrap_or_else(|| vertex_hole(area, vertex));
-            let base = texel_flag(area, texel);
-            let marks = edits.and_then(|e| e.texels.get(&texel)).map_or(base, |&(mask, v)| base & !mask | v & mask);
-            return Some((hole, marks & (NO_CLUTTER | ROAD)));
+            let mut data = TerrainData::default();
+            for cell in 0..256 {
+                let start = corner + Vec2::new((cell % 16) as f32, (cell / 16) as f32) * 32.0;
+                if start.cmpgt(high).any() || (start + 32.0).cmplt(low).any() { continue; }
+                let Some(raw) = area.cells[cell].as_ref() else { continue };
+                let texel = |n: usize| (cell / 16 * 64 + n / 64) * TEXELS + cell % 16 * 64 + n % 64;
+                let inside: Vec<bool> = (0..4096).map(|n| points.contains(&crate::area_ops::key(
+                    start + Vec2::new((n % 64) as f32 + 0.5, (n / 64) as f32 + 0.5) * 0.5))).collect();
+                let count = inside.iter().filter(|i| **i).count();
+                if count == 0 { continue; }
+                let slot_now = |n: usize| {
+                    let base = raw.zone_flag(n % 64, n / 64).unwrap_or(0);
+                    let flag = edits.and_then(|e| e.texels.get(&texel(n))).map_or(base, |&(mask, v)| base & !mask | v & mask);
+                    ((flag & ZONE_SLOT) >> 3) as usize
+                };
+                let now: Vec<usize> = (0..4096).map(slot_now).collect();
+                let mut ids = edits.and_then(|e| e.zones.get(&cell).copied()).or_else(|| raw.zones()).unwrap_or([0; 4]);
+                // Slots the ground around it still needs.
+                let mut needed = [false; 4];
+                for (slot, inside) in now.iter().zip(&inside) { if !inside { needed[*slot] = true; } }
+                let known = ids.iter().position(|&id| id == zone);
+                let Some(slot) = known.or_else(|| (1..4).find(|&i| ids[i] == 0 && !needed[i])).filter(|_| count < 4096)
+                    .or_else(|| (0..4).find(|&i| !needed[i])) else { full += 1; continue };
+                covered += count;
+                if count == 4096 { ids = [0; 4]; }
+                ids[slot] = zone;
+                data.zones.insert(cell, ids);
+                for (n, _) in now.iter().zip(&inside).enumerate().filter(|(_, (now, inside))| **inside && **now != slot) {
+                    data.texels.insert(texel(n), (ZONE_SLOT, (slot as u8) << 3));
+                }
+            }
+            if data.zones.is_empty() { continue; }
+            let before = swap(self.edits.entry(path.to_owned()).or_default(), &data, Some(area));
+            let stroke = self.stroke.entry(path.to_owned()).or_default();
+            stroke.texels.extend(before.texels);
+            stroke.zones.extend(before.zones);
+            self.stale.insert(path.to_owned());
+            self.serial += 1;
         }
-        None
+        self.end_stroke();
+        (covered / 4, full)
     }
 
     /// Set holes on vertices and marks on texels, given in world positions,
@@ -238,8 +356,8 @@ impl DataTool {
                 let local = (at - low) / 2.0;
                 if local.min_element() < -0.1 || local.max_element() > 256.1 { continue; }
                 let vertex = local.y.round() as usize * VERTICES + local.x.round() as usize;
-                if hole != vertex_hole(area, vertex)
-                    || self.edits.get(path).is_some_and(|e| e.holes.contains_key(&vertex)) {
+                let now = self.edits.get(path).and_then(|e| e.holes.get(&vertex).copied()).unwrap_or_else(|| vertex_hole(area, vertex));
+                if hole != now {
                     data.holes.insert(vertex, hole);
                 }
             }
@@ -248,8 +366,9 @@ impl DataTool {
                 if local.min_element() < 0.0 || local.max_element() >= TEXELS as f32 { continue; }
                 let texel = local.y as usize * TEXELS + local.x as usize;
                 if area.cells[cell_of_texel(texel)].is_none() { continue; }
-                if texel_flag(area, texel) & (NO_CLUTTER | ROAD) != bits
-                    || self.edits.get(path).is_some_and(|e| e.texels.contains_key(&texel)) {
+                let base = texel_flag(area, texel);
+                let now = self.edits.get(path).and_then(|e| e.texels.get(&texel)).map_or(base, |&(mask, v)| base & !mask | v & mask);
+                if now & (NO_CLUTTER | ROAD) != bits {
                     data.texels.insert(texel, (NO_CLUTTER | ROAD, bits));
                 }
             }
@@ -346,6 +465,44 @@ impl DataTool {
     }
 }
 
+/// Low corner, content and edits of the loaded tiles.
+pub struct Reader<'a> {
+    tiles: Vec<(Vec2, &'a RawArea, Option<&'a TerrainData>)>,
+    /// The tile of the last place, most likely also that of the next.
+    last: std::cell::Cell<usize>,
+}
+
+impl<'a> Reader<'a> {
+    fn find(&self, at: Vec2) -> Option<(Vec2, &'a RawArea, Option<&'a TerrainData>)> {
+        let count = self.tiles.len();
+        let first = self.last.get();
+        let found = (0..count).map(|i| (first + i) % count).find(|&i| {
+            let local = at - self.tiles[i].0;
+            local.min_element() >= 0.0 && local.max_element() < 512.0
+        })?;
+        self.last.set(found);
+        let (low, area, edits) = self.tiles[found];
+        Some((at - low, area, edits))
+    }
+
+    pub fn hole(&self, at: Vec2) -> Option<bool> {
+        let (local, area, edits) = self.find(at)?;
+        let vertex = (local.y / 2.0).round() as usize * VERTICES + (local.x / 2.0).round() as usize;
+        Some(edits.and_then(|e| e.holes.get(&vertex).copied()).unwrap_or_else(|| vertex_hole(area, vertex)))
+    }
+
+    /// Road and clutter marks, and the zone, 0 for none.
+    pub fn marks_and_zone(&self, at: Vec2) -> Option<(u8, u32)> {
+        let (local, area, edits) = self.find(at)?;
+        let texel = (local.y * 2.0) as usize * TEXELS + (local.x * 2.0) as usize;
+        let base = texel_flag(area, texel);
+        let flag = edits.and_then(|e| e.texels.get(&texel)).map_or(base, |&(mask, v)| base & !mask | v & mask);
+        let cell = cell_of_texel(texel);
+        let ids = edits.and_then(|e| e.zones.get(&cell).copied()).or_else(|| area.cells[cell].as_ref()?.zones());
+        Some((flag & (NO_CLUTTER | ROAD), ids.map_or(0, |ids| ids[((flag & ZONE_SLOT) >> 3) as usize])))
+    }
+}
+
 fn patch(bytes: &[u8], data: &TerrainData) -> Result<Vec<u8>, String> {
     RawArea::from_bytes(bytes.to_vec())?.with_terrain_data(data)
 }
@@ -391,6 +548,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cell_with_five_zones_keeps_the_four_largest() {
+        use wildstar_formats::area::builder::AreaBuilder;
+        let area = RawArea::from_bytes(AreaBuilder::flat(10.0, 0).build().unwrap()).unwrap();
+        let mut edit = TerrainEdit::default();
+        edit.load(Path::new("T.4040.area"), &area, Vec2::splat(256.0));
+        let (mut loaded, mut streaming) = (LoadedArea { tile: Some(area), ..Default::default() }, WorldStreaming::default());
+        let mut tool = DataTool::default();
+        // Stripes of 10, 8, 6, 5 and 3 m.
+        let zone = |at: Vec2| Some([(10.0, 1), (18.0, 2), (24.0, 3), (29.0, 4), (32.0, 5)].iter().find(|z| at.x < z.0)?.1);
+        let range = (Vec2::ZERO, Vec2::splat(31.0));
+        assert_eq!(tool.lay_zones(&streaming, &loaded, &edit, range, &zone), (true, 1));
+        assert_eq!(tool.pushes, 1);
+        let ids = |tool: &DataTool, streaming: &WorldStreaming, loaded: &LoadedArea| [5.0, 15.0, 20.0, 26.0, 31.0]
+            .map(|x| tool.reader(streaming, loaded, &edit).marks_and_zone(Vec2::new(x, 9.0)).unwrap().1);
+        assert_eq!(ids(&tool, &streaming, &loaded)[..4], [1, 2, 3, 4]);
+        assert_ne!(ids(&tool, &streaming, &loaded)[4], 5);
+        tool.refresh(&mut streaming, &mut loaded, &edit);
+        assert_eq!(ids(&tool, &streaming, &loaded)[..4], [1, 2, 3, 4]);
+        assert!(tool.step(false));
+        assert_eq!(ids(&tool, &streaming, &loaded), [0; 5]);
+    }
+
+    #[test]
     fn marks_keep_the_textures_painted_since_the_file_was_read() {
         use wildstar_formats::area::builder::AreaBuilder;
         let mut area = RawArea::from_bytes(AreaBuilder::flat(0.0, 0).build().unwrap()).unwrap();
@@ -419,6 +599,34 @@ mod tests {
         assert!(tool.step(false));
         let back = patch(&cut.original, &tool.edits[&path]).unwrap();
         assert_eq!(back, area.original);
+    }
+
+    #[test]
+    fn a_zone_fills_whole_cells_and_shares_those_at_its_edge() {
+        use wildstar_formats::area::{builder::AreaBuilder, zone_write::CellAssign};
+        let area = RawArea::from_bytes(AreaBuilder::flat(10.0, 0).build().unwrap()).unwrap();
+        let base = (0..256).map(|i| (i, CellAssign { zone: Some(12), ..Default::default() })).collect();
+        let area = RawArea::from_bytes(area.with_zone_sky(&base).unwrap()).unwrap();
+        let mut edit = TerrainEdit::default();
+        edit.load(Path::new("T.4040.area"), &area, Vec2::splat(256.0));
+        let mut loaded = LoadedArea { tile: Some(area), ..Default::default() };
+        let mut streaming = WorldStreaming::default();
+        let mut tool = DataTool::default();
+        let points = |a: f32, b: f32| -> HashSet<_> { crate::area_ops::rectangle(Vec2::splat(a), Vec2::splat(b)).into_iter().collect() };
+        let at = |s: &WorldStreaming, l: &LoadedArea, e: &TerrainEdit, v: f32| zone_at_point(s, l, e, Vec2::splat(v));
+        let (metres, full) = tool.lay_zone(&streaming, &loaded, &edit, 77, &points(10.0, 80.0));
+        assert_eq!((metres, full), (72 * 72, 0));
+        tool.refresh(&mut streaming, &mut loaded, &edit);
+        assert_eq!([5.0, 20.0, 50.0, 79.0, 85.0].map(|v| at(&streaming, &loaded, &edit, v)), [Some(12), Some(77), Some(77), Some(77), Some(12)]);
+        assert_eq!(loaded.tile.as_ref().unwrap().cells[17].as_ref().unwrap().zones(), Some([77, 0, 0, 0]));
+        // More zones than a cell holds: slots nothing needs any more are used again.
+        for (zone, a) in [(1, 0.0), (2, 8.0), (3, 0.0)] {
+            assert_eq!(tool.lay_zone(&streaming, &loaded, &edit, zone, &points(a, a + 6.0)).1, 0);
+            tool.refresh(&mut streaming, &mut loaded, &edit);
+        }
+        assert_eq!([2.0, 11.0, 20.0].map(|v| at(&streaming, &loaded, &edit, v)), [Some(3), Some(2), Some(77)]);
+        for _ in 0..4 { assert!(tool.step(false)); tool.refresh(&mut streaming, &mut loaded, &edit); }
+        assert_eq!([2.0, 11.0, 20.0, 50.0].map(|v| at(&streaming, &loaded, &edit, v)), [Some(12); 4]);
     }
 
     #[test]

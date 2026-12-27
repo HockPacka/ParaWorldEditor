@@ -30,6 +30,8 @@ pub struct Set {
 #[derive(Default)]
 pub struct Palettes {
     sets: Option<Vec<Set>>,
+    /// Those of the parts folder as they came; only changed ones go into the user's file.
+    supplied: Vec<Set>,
     pub current: usize,
     pub new_set: String,
     pub new_color: String,
@@ -98,7 +100,14 @@ fn free_key(keys: impl Iterator<Item = u8>, key: u8) -> Vec<u8> {
 
 impl Palettes {
     fn sets_mut(&mut self) -> &mut Vec<Set> {
-        self.sets.get_or_insert_with(|| parse(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default()))
+        if self.sets.is_none() {
+            let mut sets = parse(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default());
+            self.supplied = crate::parts::files("Palettes", "txt").iter().filter_map(|p| std::fs::read_to_string(p).ok()).flat_map(|t| parse(&t))
+                .filter(|s| !sets.iter().any(|own| own.name.eq_ignore_ascii_case(&s.name))).collect();
+            sets.extend(self.supplied.iter().cloned());
+            self.sets = Some(sets);
+        }
+        self.sets.as_mut().unwrap()
     }
 
     pub fn current_set(&mut self) -> &mut Set {
@@ -113,7 +122,8 @@ impl Palettes {
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            std::fs::write(file, text(self.sets_mut())).map_err(|e| e.to_string())
+            let own: Vec<Set> = self.sets_mut().clone().into_iter().filter(|s| !self.supplied.contains(s)).collect();
+            std::fs::write(file, text(&own)).map_err(|e| e.to_string())
         })() {
             Ok(()) => String::new(),
             Err(e) => format!("Palette not saved: {e}"),

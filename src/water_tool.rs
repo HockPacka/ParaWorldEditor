@@ -5,10 +5,14 @@
 //! depths follow the terrain as it is then.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bevy_egui::egui;
 use wildstar_formats::area::RawArea;
 use wildstar_formats::area::water_write::{CellWater, Chunk, WaterStyle, along_river, tile_origin};
+
+/// The water that cells had, by tile, oldest first.
+type Before = Vec<(PathBuf, BTreeMap<usize, CellWater>)>;
 
 struct TileEdit {
     cells: BTreeMap<usize, CellWater>,
@@ -37,6 +41,12 @@ pub struct WaterTool {
     whole_tile: bool,
     edits: HashMap<PathBuf, TileEdit>,
     message: String,
+    /// What the cells had before each step, and the step still being made.
+    undo: Vec<Before>,
+    redo: Vec<Before>,
+    running: Before,
+    /// Counts the steps, for the history.
+    pub pushes: u64,
     /// Tile whose water surfaces have to be drawn again.
     pub refresh: Option<PathBuf>,
     /// Further tiles waiting for the same, one per frame.
@@ -46,7 +56,20 @@ pub struct WaterTool {
 impl WaterTool {
     /// Changes with the content of the edits, 0 for none.
     pub fn mark(&self) -> u64 { crate::file_menu::mark(self.edits.iter().map(|(p, e)| (p, &e.bytes))) }
-    pub fn forget(&mut self) { self.edits.clear(); }
+    pub fn forget(&mut self) {
+        self.edits.clear();
+        for steps in [&mut self.undo, &mut self.redo] { steps.clear(); }
+        self.running.clear();
+    }
+
+    /// File what was changed since the last call as one undo step.
+    pub fn end_step(&mut self) {
+        if self.running.is_empty() { return; }
+        self.undo.push(std::mem::take(&mut self.running));
+        if self.undo.len() > 64 { self.undo.remove(0); }
+        self.redo.clear();
+        self.pushes += 1;
+    }
 
     /// Whether clicks in the view belong to this tool.
     pub fn takes_clicks(&self) -> bool {
@@ -95,36 +118,55 @@ impl WaterTool {
         let chunks = cells.keys()
             .map(|&i| (i, CellWater::Chunks(wet.cells[i].as_ref().map(|c| c.water_chunks()).unwrap_or_default())))
             .collect();
-        let after = RawArea::from_bytes(area.with_water(origin, &chunks)?.0)?;
+        let after = crate::data_tool::reread(area, area.with_water(origin, &chunks)?.0)?;
         let edit = self.edits.entry(path.to_path_buf()).or_insert_with(|| TileEdit {
             cells: BTreeMap::new(),
             originals: BTreeMap::new(),
             bytes: Vec::new(),
         });
+        let mut before = BTreeMap::new();
         for (i, water) in cells {
-            if let Some(cell) = area.cells[i].as_ref() {
-                edit.originals.entry(i).or_insert_with(|| cell.water_chunks());
-            }
-            edit.cells.insert(i, water);
+            let chunks = area.cells[i].as_ref().map(|c| c.water_chunks()).unwrap_or_default();
+            edit.originals.entry(i).or_insert_with(|| chunks.clone());
+            before.insert(i, edit.cells.insert(i, water).unwrap_or(CellWater::Chunks(chunks)));
         }
+        self.running.push((path.to_path_buf(), before));
         edit.bytes = after.original.clone();
         Ok((after, dry))
     }
 
+    /// Change water while keeping what else is in these cells.
+    pub fn join(&mut self, path: &Path, area: &RawArea, heights: &[(usize, usize, f32)], cells: BTreeMap<usize, CellWater>)
+        -> Result<RawArea, String> {
+        let known = self.edits.get(path);
+        let cells = cells.into_iter().map(|(i, water)| {
+            let mut steps = match known.and_then(|e| e.cells.get(&i)) {
+                Some(CellWater::Steps(steps)) if steps.len() < 8 => steps.clone(),
+                Some(CellWater::Steps(_)) | None =>
+                    vec![CellWater::Chunks(area.cells[i].as_ref().map(|c| c.water_chunks()).unwrap_or_default())],
+                Some(other) => vec![other.clone()],
+            };
+            steps.push(water);
+            (i, CellWater::Steps(steps))
+        }).collect();
+        self.change(path, area, heights, cells).map(|(area, _)| area)
+    }
+
     /// Put a river into a tile: the cells the band touches get its surface.
     pub fn add_river(&mut self, path: &Path, area: &RawArea, heights: &[(usize, usize, f32)],
-        samples: std::sync::Arc<Vec<[f32; 3]>>, half_width: f32) -> Result<Option<RawArea>, String> {
+        samples: Arc<Vec<[f32; 3]>>, half_widths: Arc<Vec<f32>>) -> Result<Option<RawArea>, String> {
         let origin = tile_origin(path).ok_or("The file name has no tile position (Name.ZZXX.area).")?;
         let style = self.picked.unwrap_or_else(|| WaterStyle::presets()[2].1);
+        let widest = half_widths.iter().fold(0.0, |a: f32, &b| a.max(b));
         let cells: BTreeMap<usize, CellWater> = (0..256_usize)
             .filter(|&i| area.cells[i].is_some())
             .filter(|&i| {
                 let x = origin[0] + (i % 16) as f32 * 32.0 + 16.0;
                 let z = origin[1] + (i / 16) as f32 * 32.0 + 16.0;
                 // Half the cell diagonal beyond the band.
-                along_river(&samples, x, z).is_some_and(|(_, side, _)| side.abs() <= half_width + 23.0)
+                along_river(&samples, x, z).is_some_and(|(_, side, _)| side.abs() <= widest + 23.0)
             })
-            .map(|i| (i, CellWater::River { samples: samples.clone(), half_width, style }))
+            .map(|i| (i, CellWater::River { samples: samples.clone(), half_widths: half_widths.clone(), style }))
             .collect();
         if cells.is_empty() { return Ok(None); }
         self.change(path, area, heights, cells).map(|(area, _)| Some(area))
@@ -133,6 +175,62 @@ impl WaterTool {
     fn style(&self) -> WaterStyle {
         self.picked.unwrap_or_else(|| WaterStyle::presets()[self.preset.min(5)].1)
     }
+}
+
+/// Heights of the open tile that differ from those in `area`. The changes `edit`
+/// knows begin at the last save, while `area` can still hold older ground.
+pub fn unsaved(area: &RawArea, edit: &crate::terrain_edit::TerrainEdit) -> Vec<(usize, usize, f32)> {
+    crate::terrain_extras::height_changes(area, edit.grid().as_ref().map(|g| &g.heights[..]))
+}
+
+/// The loaded tiles with their unsaved heights, and whether one is open for editing.
+pub fn tiles(edit: &crate::terrain_edit::TerrainEdit, streaming: &crate::streaming::WorldStreaming, loaded: &crate::LoadedArea)
+    -> Vec<(PathBuf, Arc<RawArea>, Vec<(usize, usize, f32)>, bool)> {
+    if streaming.active_map.is_none() {
+        return edit.source.clone().zip(loaded.tile.as_ref()).map(|(path, area)| (path, Arc::new(area.clone()), unsaved(area, edit), true))
+            .into_iter().collect();
+    }
+    streaming.loaded_tiles.values().map(|t| {
+        let open = edit.source.as_deref() == Some(t.path.as_path());
+        let heights = if open && edit.is_ready() { unsaved(&t.raw_area, edit) } else {
+            crate::terrain_extras::height_changes(&t.raw_area, t.cached_heights.as_ref().map(|g| &g.heights[..]))
+        };
+        (t.path.clone(), t.raw_area.clone(), heights, open)
+    }).collect()
+}
+
+/// Show a tile whose water was changed.
+pub fn put(tool: &mut WaterTool, path: &Path, after: RawArea, open: bool, streaming: &mut crate::streaming::WorldStreaming,
+    loaded: &mut crate::LoadedArea) {
+    streaming.replace_area(path, &after);
+    if open { loaded.tile = Some(after); }
+    if !tool.redraw.iter().any(|p| p == path) { tool.redraw.push(path.to_owned()); }
+}
+
+/// Take the last change of water back, or bring it again.
+pub fn step(forward: bool, state: &mut crate::ParaWorldState, edit: &crate::terrain_edit::TerrainEdit,
+    streaming: &mut crate::streaming::WorldStreaming, loaded: &mut crate::LoadedArea) -> crate::history::Outcome {
+    use crate::history::Outcome;
+    let tool = &mut state.water_tool;
+    tool.end_step();
+    let Some(group) = (if forward { tool.redo.pop() } else { tool.undo.pop() }) else { return Outcome::Gone };
+    let all_there = |tiles: &[(PathBuf, Arc<RawArea>, Vec<(usize, usize, f32)>, bool)]|
+        group.iter().all(|(path, _)| tiles.iter().any(|t| &t.0 == path));
+    if !all_there(&tiles(edit, streaming, loaded)) {
+        if forward { tool.redo.push(group) } else { tool.undo.push(group) }
+        return Outcome::Blocked;
+    }
+    for (path, cells) in group.into_iter().rev() {
+        // Read again: a tile can be in the step twice.
+        let Some((_, area, heights, open)) = tiles(edit, streaming, loaded).into_iter().find(|t| t.0 == path) else { continue };
+        match tool.change(&path, &area, &heights, cells) {
+            Ok((after, _)) => put(tool, &path, after, open, streaming, loaded),
+            Err(error) => tool.message = error,
+        }
+    }
+    let inverse = std::mem::take(&mut tool.running);
+    if forward { tool.undo.push(inverse) } else { tool.redo.push(inverse) }
+    Outcome::Done
 }
 
 fn patch(path: &Path, bytes: &[u8], cells: &BTreeMap<usize, CellWater>) -> Result<Vec<u8>, String> {
@@ -164,6 +262,8 @@ fn lowest(area: &RawArea, cell: usize, heights: &[(usize, usize, f32)]) -> Optio
 pub fn panel(ui: &mut egui::Ui, this: &mut WaterTool, selected_cell: usize,
     tile: Option<(&Path, &RawArea)>, heights: &[(usize, usize, f32)]) -> Option<RawArea> {
     let stroke = this.stroke.take();
+    // A drag over many cells is one step.
+    if stroke.is_none() { this.end_step(); }
     if !this.open {
         return None;
     }
@@ -306,5 +406,28 @@ mod tests {
             .map(|(&i, c)| (i, CellWater::Chunks(c.clone()))).collect();
         let (back, _) = tool.change(path, &wet, &[], originals).unwrap();
         assert_eq!(back.original, area.original);
+        // Both belong to the step that is still open.
+        tool.end_step();
+        tool.end_step();
+        assert_eq!((tool.pushes, tool.undo[0].len()), (1, 2));
+        assert_eq!(tool.undo[0][0].1[&0], CellWater::Chunks(Vec::new()));
+    }
+
+    #[test]
+    fn water_keeps_the_textures_painted_since_the_file_was_read() {
+        let mut area = RawArea::from_bytes(AreaBuilder::flat(10.0, 0).build().unwrap()).unwrap();
+        for cell in [0, 5] {
+            let slots = area.cells[cell].as_mut().unwrap().blocks[1].as_mut().unwrap();
+            slots[..4].copy_from_slice(&120u32.to_le_bytes());
+        }
+        let path = Path::new("Test.4040.area");
+        let mut tool = WaterTool::default();
+        let fill = CellWater::Fill { height: 11.0, style: tool.style() };
+        let (wet, _) = tool.change(path, &area, &[], BTreeMap::from([(0, fill)])).unwrap();
+        assert!(!wet.cells[0].as_ref().unwrap().water_chunks().is_empty());
+        for cell in [0, 5] { assert_eq!(wet.cells[cell].as_ref().unwrap().layers().unwrap()[0], 120); }
+        // Taking it away again keeps them too.
+        let (dry, _) = tool.change(path, &wet, &[], BTreeMap::from([(0, CellWater::Chunks(Vec::new()))])).unwrap();
+        for cell in [0, 5] { assert_eq!(dry.cells[cell].as_ref().unwrap().layers().unwrap()[0], 120); }
     }
 }

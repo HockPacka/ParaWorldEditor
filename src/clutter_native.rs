@@ -37,9 +37,11 @@ pub struct Catalog {
 }
 /// Bumped whenever the editor rewrites a clutter table, so cached catalogs reload.
 static GENERATION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+/// The next look at a catalog reads it again.
+pub fn renew(){GENERATION.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
 pub fn generation()->u64{GENERATION.load(std::sync::atomic::Ordering::Relaxed)}
 /// A table the editor wrote into the game folder wins over the packed one.
-fn table_path(index:&AssetIndex,name:&str)->Result<std::path::PathBuf,String>{
+pub(crate) fn table_path(index:&AssetIndex,name:&str)->Result<std::path::PathBuf,String>{
     if let Some(own)=crate::debug_client::folder().map(|g|g.join("DB").join(name)).filter(|p|p.is_file()){
         return Ok(own);
     }
@@ -83,11 +85,13 @@ pub fn set_layer_clutter(index:&AssetIndex,layer:u32,preset:usize,clutter:u32,al
     Ok(format!("Texture #{layer}, {which}: clutter #{clutter} (saved in {})",target.display()))
 }
 pub fn load_catalog(index:&AssetIndex)->Result<Catalog,String>{
-    let layers=world_layers(&table_from_index(index,"WorldLayer.tbl")?)?;
-    let presets=world_clutters(&table_from_index(index,"WorldClutter.tbl")?)?;
+    let mut layers=world_layers(&table_from_index(index,"WorldLayer.tbl")?)?;
+    let mut presets=world_clutters(&table_from_index(index,"WorldClutter.tbl")?)?;
     if layers.is_empty()||presets.is_empty(){
         return Err("Clutter: empty WorldLayer/WorldClutter database".into());
     }
+    layers.extend(crate::own_materials::layers().into_iter().map(|l|(l.id,l)));
+    presets.extend(crate::own_materials::clutter().into_iter().map(|c|(c.id,c)));
     Ok(Catalog{layers,presets})
 }
 fn tile_seed(source:&Path)->u32{
@@ -316,7 +320,7 @@ mod tests {
         assets[5]=ClutterAsset{path:"Art/Flora/Plant_B.m3".into(),
             weight:2.0,min_scale:0.75,rotation_min:-2.0,
             rotation_max:2.0,..Default::default()};
-        let preset=WorldClutter{id:42,name:String::new(),density:100.0,flags:0,assets};
+        let preset=WorldClutter{id:42,name:String::new(),density:100.0,flags:0,max_slope:0.0,assets};
         let catalog=Catalog{layers:HashMap::from([(11,layer)]),
             presets:HashMap::from([(42,preset)])};
         (area,grid,catalog)

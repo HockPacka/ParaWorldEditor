@@ -162,7 +162,7 @@ pub(crate) struct PartGeometry {
     uv1: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
     layer_weights: Vec<[f32; 4]>,
-    indices: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
     // A sector can have any u32 vertex index; use the full 64-bit (sector,index) key.
     remap: HashMap<u64, u32>,
 }
@@ -189,7 +189,7 @@ impl PartGeometry {
         }
     }
 
-    fn push_vertex(&mut self, source: u64, pos: [f32; 3], normal: [f32; 3],
+    pub(crate) fn push_vertex(&mut self, source: u64, pos: [f32; 3], normal: [f32; 3],
         uv: [f32; 2], uv1: [f32; 2], color: [f32; 4]) -> u32 {
         if let Some(&i) = self.remap.get(&source) {
             return i;
@@ -222,7 +222,7 @@ impl PartGeometry {
 }
 
 /// Model UVs tile; the default sampler would clamp.
-fn repeat_sampler() -> ImageSampler {
+pub(crate) fn repeat_sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
@@ -537,6 +537,17 @@ fn i3_geometry(index: &AssetIndex, model_path: &str, data: &[u8]) -> Result<Vec<
     Ok(parts)
 }
 
+/// Name of a model in the caches; the look of a Godot scene can change while the editor runs.
+fn model_key(path: &str) -> String {
+    if crate::godot_project::is_scene(path) { crate::godot_project::look_key(path) } else { virtual_key(path) }
+}
+
+/// Whether `path` can be placed: a model of the client or a scene of the Godot project.
+pub fn known_model(index: &AssetIndex, path: &str) -> bool {
+    if crate::godot_project::is_scene(path) { return crate::godot_project::scene(path).is_some(); }
+    [".m3", ".i3"].iter().any(|e| path.to_ascii_lowercase().ends_with(e)) && index.resolve(path).is_some()
+}
+
 fn model_kind(path: &str) -> Option<ModelKind> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".m3") {
@@ -552,7 +563,7 @@ impl PropModelCache {
     /// Whether this path has already been decoded successfully or failed permanently.
     /// Deferred roots use this to avoid retrying missing/corrupt models every frame.
     fn model_is_cached(&self, path: &str) -> bool {
-        let key = virtual_key(path);
+        let key = model_key(path);
         self.models.lock().is_ok_and(|models| models.contains_key(&key))
     }
 
@@ -592,15 +603,24 @@ impl PropModelCache {
         path: &str,
         budget: &mut usize,
     ) -> Option<CachedModel> {
-        let kind = model_kind(path)?;
-        let key = virtual_key(path);
+        let scene = crate::godot_project::is_scene(path);
+        let kind = if scene { ModelKind::M3 } else { model_kind(path)? };
+        let key = model_key(path);
         if let Some(hit) = self.models.lock().ok()?.get(&key) {
             return hit.clone();
         }
-        if *budget == 0 {
+        if *budget == 0 || scene && crate::godot_project::awaited(path) {
             return None;
         }
         *budget -= 1;
+        if scene {
+            let entry = crate::godot_project::look(path).and_then(|data| {
+                crate::glb::load(&data, meshes, materials, images)
+                    .map_err(|error| warn!("{path}: {error}")).ok()
+            }).or_else(|| Some(crate::glb::marker(meshes, materials)));
+            self.models.lock().ok()?.insert(key, entry.clone());
+            return entry;
+        }
         // An M3 with a moving idle clip is kept around for CPU skinning.
         let mut animated = None;
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -677,6 +697,7 @@ impl PropModelCache {
 
     /// Human readable metadata of a model; every referenced path is checked against the client index.
     pub fn report(&self, index: &AssetIndex, path: &str) -> Vec<String> {
+        if crate::godot_project::is_scene(path) { return crate::godot_project::report(path); }
         let key = virtual_key(path);
         if let Some(hit) = self.reports.lock().ok().and_then(|r| r.get(&key).cloned()) {
             return hit;
@@ -801,6 +822,12 @@ fn bounds_of(kind: ModelKind, data: &[u8]) -> Result<([f32; 3], [f32; 3]), Strin
 
 /// Lowest and highest corner of a model at scale 1.
 pub fn model_bounds(index: &AssetIndex, path: &str) -> Result<([f32; 3], [f32; 3]), String> {
+    if crate::godot_project::is_scene(path) {
+        let scene = crate::godot_project::scene(path).ok_or("Not in the Godot project")?;
+        // The marker of a scene without a model.
+        if scene.file.is_empty() { return Ok(([-0.25, 0.0, -0.25], [0.25, 0.5, 0.25])); }
+        return Ok((scene.low, scene.high));
+    }
     let kind = model_kind(path).ok_or("Not a .m3 or .i3 model")?;
     bounds_of(kind, &read_asset(index, path).ok_or("Model not found")?)
 }
@@ -827,9 +854,7 @@ pub fn spawn_model_preview(
     cache: &PropModelCache,
     path: &str,
 ) -> Result<PreviewScene, String> {
-    let kind = model_kind(path).ok_or("Select a .m3 or .i3 model")?;
-    let data = read_asset(index, path).ok_or("Model not found in indexed ClientData or exceeds 64 MiB")?;
-    let (min, max) = bounds_of(kind, &data)?;
+    let (min, max) = model_bounds(index, path)?;
     let mut budget = 1;
     let model = cache.load(index, meshes, materials, layered_materials, images, path, &mut budget)
         .ok_or("Model has no drawable parts (or sector files could not be loaded)")?;
@@ -931,6 +956,7 @@ pub fn spawn_props(
     let mut budget = 0;
     let mut entities = Vec::with_capacity(props.len().min(1000));
     let dressed = index.map(|index| dressing_props(index, props)).unwrap_or_default();
+    let none = AssetIndex::default();
     let bare = std::env::var_os("PARAWORLD_NO_DRESSING").is_some();
     let shown = props.iter().take(3000).chain(&dressed)
         .filter(|prop| !bare || !prop.model_path.as_deref()
@@ -949,6 +975,8 @@ pub fn spawn_props(
         let marker = PropMarker { index: prop.index, model_path: prop.model_path.clone() };
         let tint = crate::prop_tint::PropTint(prop.tint);
 
+        // Scenes of a Godot project need no game client.
+        let index = index.or(prop.model_path.as_deref().is_some_and(crate::godot_project::is_scene).then_some(&none));
         let model = index
             .zip(prop.model_path.as_deref())
             .and_then(|(index, path)| cache.load(index, meshes, materials, layered_materials, images, path, &mut budget));
@@ -964,7 +992,7 @@ pub fn spawn_props(
                 let entity = commands.spawn((transform, Visibility::Hidden, marker, tint)).id();
                 entities.push(entity);
                 let deferred=index.zip(prop.model_path.as_deref()).is_some_and(|(_,path)|
-                    model_kind(path).is_some()&&!cache.model_is_cached(path));
+                    (model_kind(path).is_some()||crate::godot_project::is_scene(path))&&!cache.model_is_cached(path));
                 if deferred{commands.entity(entity).insert(PendingPropModel);}
             }
         }
@@ -993,13 +1021,17 @@ pub fn resolve_deferred_props(
     mut pending:Query<(Entity,&PropMarker,&mut Visibility),With<PendingPropModel>>,
 ){
     if edit.stroking()||paint.stroking()||clutter_paint.stroking(){return;}
-    let Some(index)=client.index.as_deref() else{return;};
+    let none=AssetIndex::default();
+    let index=client.index.as_deref().unwrap_or(&none);
     let mut budget=MODEL_LOADS_PER_FRAME;
     for (entity,marker,mut visibility) in pending.iter_mut(){
         let Some(path)=marker.model_path.as_deref() else{
             commands.entity(entity).remove::<PendingPropModel>();
             continue;
         };
+        let scene=crate::godot_project::is_scene(path);
+        if client.index.is_none()&&!scene{continue;}
+        if scene&&crate::godot_project::awaited(path){continue;}
         if budget==0&&!client.prop_models.model_is_cached(path){break;}
         let model=client.prop_models.load(index,&mut meshes,&mut materials,
             &mut layered_materials,&mut images,path,&mut budget);

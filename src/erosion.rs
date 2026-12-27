@@ -230,6 +230,17 @@ impl Field {
     }
 }
 
+/// Square metres of ground whose water runs through each point. Dips where water
+/// would stand are left out: its way through them is chance.
+pub fn flow(ground: &Heights) -> std::collections::HashMap<Key, f32> {
+    let weights: Heights = ground.keys().map(|&k| (k, 1.0)).collect();
+    let Some(field) = Field::new(&weights, ground) else { return Default::default() };
+    let mut level = Vec::new();
+    let (to, order) = field.drain(1, &mut level);
+    let area = field.gather(&to, &order, &level);
+    (0..area.len()).filter(|&i| !field.heights[i].is_nan() && level[i] < field.heights[i] + 0.3).map(|i| (field.key(i), area[i])).collect()
+}
+
 /// The weather on one grid. `done` is told after each.
 fn weather(field: &mut Field, water: &Water, strength: f32, done: &dyn Fn() -> bool) -> Option<()> {
     let count = field.heights.len();

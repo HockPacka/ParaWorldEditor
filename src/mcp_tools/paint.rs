@@ -1,10 +1,12 @@
 //! Textures and ground colour for AI clients: brushes, whole areas, rules by height
 //! and slope, grids of textures. Every call is one step of the undo history.
+use std::collections::HashSet;
+
 use bevy::prelude::*;
 use serde_json::{Value, json};
 
 use super::{Line, World, id, needed_or, number, png, query, holds, text, tool, weight, within};
-use crate::area_ops::{self, Heights};
+use crate::area_ops::{self, Relief};
 use crate::mcp::Answer;
 use crate::terrain_paint::TerrainPaint;
 use crate::terrain_tools::{NoiseKind, SplatRules, noise};
@@ -28,12 +30,17 @@ pub fn list() -> Vec<Value> {
         fields.insert("core".into(), n("Share of the radius with the full strength, 0 to 0.95, default 0.5; the rest fades out"));
         fields.insert("area".into(), json!({"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"},
             "description": "Instead of points: the rectangle [min_x, min_z, max_x, max_z]"}));
+        super::masks::fields(fields);
         if limits {
+            fields.insert("feather".into(), n("Metres over which the edge of area fades out, 0 to 200, default 0"));
             fields.insert("strength".into(), n("0 to 1, default 1"));
             fields.insert("min_slope".into(), n("Only ground at least this steep, in degrees"));
             fields.insert("max_slope".into(), n("Only ground at most this steep, in degrees"));
             fields.insert("min_height".into(), n("Only ground from this height"));
             fields.insert("max_height".into(), n("Only ground up to this height"));
+            fields.insert("on".into(), json!({"type": "string", "enum": super::form::FORMS, "description": "Only on this form of the ground: hollows, ridges, \
+                streams (where water runs down), foot (level ground below slopes), worn or settled (what weather_ground took away or left)"}));
+            fields.insert("on_size".into(), n("Metres of that form, 4 to 200, default 12; for streams the distance between them, default 30"));
             fields.insert("fade".into(), n("Degrees and metres over which these limits fade, 0 to 50, default 3"));
             fields.insert("break_up".into(), n("0 to 1: irregular, patchy edges instead of even ones, default 0"));
             fields.insert("patch_size".into(), n("Metres of one patch for break_up and vary, default 12"));
@@ -46,13 +53,15 @@ pub fn list() -> Vec<Value> {
         tool("show_textures", "Picture of ground textures side by side, four in a row, in the order asked for.", json!({
             "textures": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "integer"}, "description": "Ids from list_textures"}}),
             &["textures"], true, false),
+        tool("list_masks", "Brush pictures for mask in the painting tools: strokes, fans, crescents, drifts and more, eight in a row in the order of the names. \
+            Stamp them with a purpose: a fan below a wall, a drift along a way, a crescent round a rock.", json!({"query": s("Words, for example zug")}), &[], true, false),
         tool("get_textures", "Which textures show on the ground: their shares, and a grid of the strongest one. Rows go along +z, \
             columns along +x; null is not loaded.", json!({"x": n("Centre"), "z": n("Centre"), "size": n("Side in metres, default 100, up to 1500"),
                 "count": i("Points per side, 1 to 33, default 9")}), &["x", "z"], true, false),
         tool("paint_texture", "Paint a ground texture with a brush, or lay it on an area. A 32 m cell holds four textures.", place(json!({
             "texture": i("Id from list_textures"),
             "mode": {"type": "string", "enum": ["paint", "erase"], "description": "erase takes the texture away where another lies under it; default paint"},
-            "make_room": b("In cells with four other textures push out the one that shows least; else they stay as they are")}), true),
+            "make_room": b("In cells with four other textures push out the one that shows least, which can leave straight edges; else the paint fades out before them")}), true),
             &["texture"], false, false),
         tool("replace_texture", "Swap one texture for another in all 32 m cells the area or the brush touches.", place(json!({
             "from": i("Id of the texture to take away"), "to": i("Id of the texture that takes its place")}), false), &["from", "to"], false, false),
@@ -67,53 +76,33 @@ pub fn list() -> Vec<Value> {
             "textures": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "integer"}, "description": "The ids used"},
             "rows": {"type": "array", "description": "Rows along +z of positions in textures (0 is the first) along +x; null leaves the ground as it is",
                 "items": {"type": "array", "items": {"type": ["integer", "null"]}}}}), &["min_x", "min_z", "step", "textures", "rows"], false, false),
+        tool("set_colors", "Tint the ground from a grid of colours, evenly blended between them, whatever its texture. For whole landscapes. #808080 is neutral.", json!({
+            "min_x": n("Place of the first value"), "min_z": n("Place of the first value"), "step": n("Metres between values, 1 to 64"),
+            "strength": n("0 to 1, default 1"),
+            "rows": {"type": "array", "description": "Rows along +z of #rrggbb along +x; null leaves the ground as it is",
+                "items": {"type": "array", "items": {"type": ["string", "null"]}}}}), &["min_x", "min_z", "step", "rows"], false, false),
+        tool("paint_texture_size", "Draw the textures on the ground smaller or larger there. Small may lie right beside large. With mix_size both sizes are spread in patches, which breaks up the repeats of large meadows and walls. Only .ParaT maps can hold it.", place(json!({
+            "size": n("0.25 to 10 times the size of the material, 1 = normal"),
+            "mix_size": n("A second size, laid beside the first in patches"), "mix_patch": n("Metres of these patches, 3 to 200, default 20"),
+            "soft": {"type": "boolean", "description": "Lead over through the sizes in between instead of a direct border, default true"},
+            "only_texture": i("Texture id: only where it is the strongest"),
+            "percent": {"type": "integer", "enum": crate::texture_size::PERCENT, "description": "Old way to give the size, in Terrain3D's steps"}}), true), &[], false, false),
         tool("paint_color", "Tint the ground without changing its texture. #808080 is neutral, darker darkens, lighter lightens.", place(json!({
             "mode": {"type": "string", "enum": COLOR_MODES, "description": "color goes towards the colour, vary makes soft light and dark patches; default color"},
             "color": s("#rrggbb for mode color")}), true), &[], false, false),
     ]
 }
 
-/// Height and slope of a piece of ground on the 2 m grid.
-pub struct Relief { low: (i32, i32), wide: usize, high: usize, points: Vec<Option<(f32, f32)>> }
-
-impl Relief {
-    pub fn new(ground: &Heights, range: (Vec2, Vec2)) -> Self {
-        let (low, top) = (area_ops::key(range.0 - 2.0), area_ops::key(range.1 + 2.0));
-        let (wide, high) = ((top.0 - low.0 + 1) as usize, (top.1 - low.1 + 1) as usize);
-        let points = (0..high as i32).flat_map(|z| (0..wide as i32).map(move |x| (low.0 + x, low.1 + z)))
-            .map(|(x, z)| {
-                let here = *ground.get(&(x, z))?;
-                let near = |x, z| ground.get(&(x, z)).copied().unwrap_or(here);
-                let rise = Vec2::new(near(x + 1, z) - near(x - 1, z), near(x, z + 1) - near(x, z - 1)) / 4.0;
-                Some((here, rise.length().atan().to_degrees()))
-            }).collect();
-        Self { low, wide, high, points }
-    }
-
-    /// Height and slope in degrees, even between the points of the grid.
-    pub fn at(&self, at: Vec2) -> Option<(f32, f32)> {
-        let local = at / 2.0 - Vec2::new(self.low.0 as f32, self.low.1 as f32);
-        if local.min_element() < 0.0 { return None; }
-        let (x, z) = (local.x as usize, local.y as usize);
-        let part = local.fract();
-        let mut sum = (0.0, 0.0, 0.0);
-        for (dx, dz, share) in [(0, 0, (1.0 - part.x) * (1.0 - part.y)), (1, 0, part.x * (1.0 - part.y)),
-            (0, 1, (1.0 - part.x) * part.y), (1, 1, part.x * part.y)] {
-            if x + dx >= self.wide || z + dz >= self.high { continue; }
-            let Some((height, slope)) = self.points[(z + dz) * self.wide + x + dx] else { continue };
-            sum = (sum.0 + height * share, sum.1 + slope * share, sum.2 + share);
-        }
-        (sum.2 > 1e-4).then(|| (sum.0 / sum.2, sum.1 / sum.2))
-    }
-}
-
 /// The brush or the rectangle of a call.
-enum Shape { Brush(Line, f32, f32), Area(Vec2, Vec2) }
+pub(super) enum Shape { Brush(Line, f32, f32), Area(Vec2, Vec2, f32), Stamps(super::masks::Stamps) }
 
 impl Shape {
-    fn read(args: &Value) -> Result<Self, String> {
+    pub(super) fn read(args: &Value) -> Result<Self, String> {
         let given = |name: &str| args.get(name).is_some_and(|v| !v.is_null());
-        if given("points") == given("area") { return Err("Give either points with a radius, or area".into()); }
+        if [given("points"), given("area"), given("mask") || given("stamps")].into_iter().filter(|&g| g).count() != 1 {
+            return Err("Give either points with a radius, or area, or a mask with stamps".into());
+        }
+        if !given("points") && !given("area") { return Ok(Self::Stamps(super::masks::Stamps::read(args)?)); }
         if given("points") {
             if !given("radius") { return Err("radius is missing".into()); }
             return Ok(Self::Brush(Line::read(args)?, within(args, "radius", 0.0, 1.0, 600.0)?, within(args, "core", 0.5, 0.0, 0.95)?));
@@ -121,41 +110,49 @@ impl Shape {
         let sides: Vec<f32> = args["area"].as_array().into_iter().flatten()
             .filter_map(Value::as_f64).map(|v| v as f32).filter(|v| v.abs() < 1e6).collect();
         match sides[..] {
-            [a, b, c, d] if a < c && b < d => Ok(Self::Area(Vec2::new(a, b), Vec2::new(c, d))),
+            [a, b, c, d] if a < c && b < d => Ok(Self::Area(Vec2::new(a, b), Vec2::new(c, d), within(args, "feather", 0.0, 0.0, 200.0)?)),
             _ => Err("area has to be [min_x, min_z, max_x, max_z]".into()),
         }
     }
 
-    fn range(&self) -> Result<(Vec2, Vec2), String> {
+    pub(super) fn range(&self) -> Result<(Vec2, Vec2), String> {
         match self {
             Self::Brush(line, radius, _) => line.range(*radius),
-            Self::Area(low, high) => {
-                let size = *high - *low;
-                if size.x * size.y > 4.0 * super::MOST_POINTS {
-                    return Err("Too much ground for one call, at most 2000 x 2000 m. Split it up.".into());
-                }
-                Ok((*low, *high))
-            }
+            Self::Area(low, high, _) => together(*low, *high),
+            Self::Stamps(stamps) => { let (low, high) = stamps.range(); together(low, high) }
         }
     }
 
-    fn share(&self, at: Vec2) -> f32 {
+    pub(super) fn share(&self, at: Vec2) -> f32 {
         match self {
             Self::Brush(line, radius, core) => weight(line.nearest(at).0, *radius, *core),
-            Self::Area(low, high) => if at.cmpge(*low).all() && at.cmplt(*high).all() { 1.0 } else { 0.0 },
+            Self::Area(low, high, feather) => {
+                let inside = (at - *low).min(*high - at).min_element();
+                if inside < 0.0 { return 0.0; }
+                let t = if *feather > 0.0 { (inside / feather).min(1.0) } else { 1.0 };
+                t * t * (3.0 - 2.0 * t)
+            }
+            Self::Stamps(stamps) => stamps.share(at),
         }
     }
 }
 
+fn together(low: Vec2, high: Vec2) -> Result<(Vec2, Vec2), String> {
+    if (high - low).element_product() > 4.0 * super::MOST_POINTS {
+        return Err("Too much ground for one call, at most 2000 x 2000 m. Split it up.".into());
+    }
+    Ok((low, high))
+}
+
 /// How strongly a call paints at a place.
-struct Share { shape: Shape, strength: f32, limits: [Option<f32>; 4], fade: f32, break_up: f32, patch: f32, relief: Option<Relief> }
+struct Share { shape: Shape, strength: f32, limits: [Option<f32>; 4], fade: f32, break_up: f32, patch: f32, relief: Option<Relief>, form: Option<super::form::Form> }
 
 impl Share {
     fn read(args: &Value, shape: Shape) -> Result<Self, String> {
         Ok(Self { shape, strength: within(args, "strength", 1.0, 0.0, 1.0)?,
             limits: [number(args, "min_slope")?, number(args, "max_slope")?, number(args, "min_height")?, number(args, "max_height")?],
             fade: within(args, "fade", 3.0, 0.0, 50.0)?, break_up: within(args, "break_up", 0.0, 0.0, 1.0)?,
-            patch: within(args, "patch_size", 12.0, 2.0, 1000.0)?, relief: None })
+            patch: within(args, "patch_size", 12.0, 2.0, 1000.0)?, relief: None, form: None })
     }
 
     fn at(&self, at: Vec2) -> f32 {
@@ -169,6 +166,7 @@ impl Share {
             share *= steep.map_or(1.0, |v| over(slope, v)) * flat.map_or(1.0, |v| over(v, slope))
                 * low.map_or(1.0, |v| over(height, v)) * high.map_or(1.0, |v| over(v, height));
         }
+        if let Some(form) = &self.form { share *= form.at(at); }
         if self.break_up > 0.0 && share > 0.0 {
             // The weaker the brush, the more patches it loses: full in the core, ragged at the edge.
             let patch = (noise(at, self.patch, NoiseKind::Fbm) + 0.5).clamp(0.0, 1.0);
@@ -177,6 +175,23 @@ impl Share {
         }
         share * self.strength
     }
+}
+
+/// How much of a paint is left near 32 m cells that cannot take it: 0 at their edge,
+/// all of it 12 m away. Without that the paint would end in a straight line.
+fn beside_full(at: Vec2, full: &HashSet<(i32, i32)>) -> f32 {
+    if full.is_empty() { return 1.0; }
+    let cell = (at / 32.0).floor();
+    let mut left = 1.0f32;
+    for dz in -1..=1 { for dx in -1..=1 {
+        let other = (cell.x as i32 + dx, cell.y as i32 + dz);
+        if !full.contains(&other) { continue; }
+        let low = Vec2::new(other.0 as f32, other.1 as f32) * 32.0;
+        // An uneven edge does not show the square it stops at.
+        let wander = (noise(at, 9.0, NoiseKind::Fbm) + 0.5).clamp(0.0, 1.0) * 7.0;
+        left = left.min(((at.distance(at.clamp(low, low + 32.0)) - wander) / 5.0).clamp(0.0, 1.0));
+    } }
+    left * left * (3.0 - 2.0 * left)
 }
 
 /// Textures in a grid, blended between its values.
@@ -221,7 +236,48 @@ impl Grid {
     }
 }
 
-fn hex(color: &str) -> Option<[u8; 3]> {
+/// Ground colours in a grid, blended between its values.
+struct ColorGrid { low: Vec2, step: f32, wide: usize, high: usize, colors: Vec<Option<[u8; 3]>> }
+
+impl ColorGrid {
+    fn read(args: &Value) -> Result<Self, String> {
+        let step = within(args, "step", 0.0, 1.0, 64.0)?;
+        let low = Vec2::new(super::needed(args, "min_x")?, super::needed(args, "min_z")?);
+        let rows: Vec<&Vec<Value>> = args["rows"].as_array().into_iter().flatten().filter_map(Value::as_array).collect();
+        let (wide, high) = (rows.first().map_or(0, |r| r.len()), rows.len());
+        if wide < 2 || high < 2 || rows.iter().any(|r| r.len() != wide) || Some(high) != args["rows"].as_array().map(Vec::len) {
+            return Err("rows has to hold at least 2 by 2 values, all rows equally long".into());
+        }
+        let colors = rows.into_iter().flatten().map(|v| if v.is_null() { Ok(None) } else {
+            v.as_str().and_then(hex).map(Some).ok_or("Every value in rows has to look like #7f8a90 or be null".to_owned())
+        }).collect::<Result<_, String>>()?;
+        Ok(Self { low, step, wide, high, colors })
+    }
+
+    fn range(&self) -> (Vec2, Vec2) {
+        (self.low, self.low + Vec2::new((self.wide - 1) as f32, (self.high - 1) as f32) * self.step)
+    }
+
+    /// The colour of a place and how far it counts there, less towards values that are left out.
+    fn at(&self, at: Vec2) -> Option<([u8; 3], f32)> {
+        let local = (at - self.low) / self.step;
+        let last = Vec2::new((self.wide - 1) as f32, (self.high - 1) as f32);
+        if local.min_element() < -1e-3 || local.cmpgt(last + 1e-3).any() { return None; }
+        let local = local.clamp(Vec2::ZERO, last);
+        let (x, z) = ((local.x as usize).min(self.wide - 2), (local.y as usize).min(self.high - 2));
+        let part = local - Vec2::new(x as f32, z as f32);
+        let (mut sum, mut share) = ([0.0f32; 3], 0.0f32);
+        for (x, z, w) in [(x, z, (1.0 - part.x) * (1.0 - part.y)), (x + 1, z, part.x * (1.0 - part.y)),
+            (x, z + 1, (1.0 - part.x) * part.y), (x + 1, z + 1, part.x * part.y)] {
+            let Some(color) = self.colors[z * self.wide + x] else { continue };
+            for n in 0..3 { sum[n] += color[n] as f32 * w; }
+            share += w;
+        }
+        (share > 1e-3).then(|| (sum.map(|c| (c / share).round() as u8), share))
+    }
+}
+
+pub(super) fn hex(color: &str) -> Option<[u8; 3]> {
     let digits = color.trim().trim_start_matches('#');
     if digits.len() != 6 || !digits.is_ascii() { return None; }
     let part = |n: usize| u8::from_str_radix(&digits[n..n + 2], 16).ok();
@@ -245,7 +301,7 @@ fn tint(mode: &str, now: [u8; 3], color: [u8; 3], wave: f32) -> [u8; 3] {
 
 impl World<'_, '_, '_, '_, '_> {
     /// The textures the client has; an error names the first one it has not.
-    fn known(&mut self, ids: &[u32]) -> Result<(), String> {
+    pub(super) fn known(&mut self, ids: &[u32]) -> Result<(), String> {
         self.paint.ensure_library(self.client);
         match ids.iter().find(|&&id| !self.paint.library.iter().any(|l| l.id == id)) {
             Some(id) => Err(format!("No texture {id}, see list_textures")),
@@ -254,7 +310,7 @@ impl World<'_, '_, '_, '_, '_> {
     }
 
     /// Make sure something in the range is loaded, and say when not all of it is.
-    fn start(&mut self, (low, high): (Vec2, Vec2)) -> Result<&'static str, String> {
+    pub(super) fn start(&mut self, (low, high): (Vec2, Vec2)) -> Result<&'static str, String> {
         let steps = ((high - low) / 64.0).ceil().max(Vec2::ONE);
         let places: Vec<Vec2> = (0..=steps.y as i32).flat_map(|z| (0..=steps.x as i32)
             .map(move |x| low + (high - low) * Vec2::new(x as f32, z as f32) / steps)).collect();
@@ -269,7 +325,7 @@ impl World<'_, '_, '_, '_, '_> {
     }
 
     /// Paint all loaded tiles of the range as one step. Says whether something changed.
-    fn painted(&mut self, range: (Vec2, Vec2), work: &mut dyn FnMut(&mut TerrainPaint) -> bool) -> bool {
+    pub(super) fn painted(&mut self, range: (Vec2, Vec2), work: &mut dyn FnMut(&mut TerrainPaint) -> bool) -> bool {
         let mut any = false;
         self.streaming.for_tiles(range, self.edit, self.paint, &mut |edit, paint| {
             if (range.0.max(edit.origin - 256.0)).cmpge(range.1.min(edit.origin + 256.0)).any() { return (false, false); }
@@ -297,6 +353,7 @@ impl World<'_, '_, '_, '_, '_> {
                 self.known(&ids)?;
                 Ok((self.swatches(&ids), None))
             }
+            "list_masks" => Ok((super::masks::show(args), None)),
             "get_textures" => Ok((text(self.look_up(args)?), None)),
             "paint_texture" => {
                 let texture = id(&args["texture"], "texture")?;
@@ -305,6 +362,7 @@ impl World<'_, '_, '_, '_, '_> {
                 let range = share.shape.range()?;
                 let left_out = self.start(range)?;
                 if share.limits.iter().any(Option::is_some) { share.relief = Some(self.relief(range)); }
+                share.form = self.form(args, range)?;
                 let room = args["make_room"].as_bool().unwrap_or(false);
                 let mode = args["mode"].as_str().unwrap_or("paint");
                 let mut full = 0;
@@ -313,11 +371,30 @@ impl World<'_, '_, '_, '_, '_> {
                         let share = share.at(at);
                         (share > 0.0).then_some(([(texture, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)], share))
                     })),
-                    "paint" => self.painted(range, &mut |paint| {
-                        let (changed, cells) = paint.paint_where(texture, &|at| share.at(at));
-                        full += cells;
-                        changed
-                    }),
+                    "paint" => {
+                        let mut cells: HashSet<(i32, i32)> = HashSet::new();
+                        self.streaming.for_tiles((range.0 - 12.0, range.1 + 12.0), self.edit, self.paint, &mut |_, paint| {
+                            let corner = ((paint.origin - 256.0) / 32.0).round();
+                            cells.extend(paint.cells_with_full_slots().into_iter().filter(|&c| !paint.can_take(c, texture))
+                                .map(|c| (corner.x as i32 + (c % 16) as i32, corner.y as i32 + (c / 16) as i32)));
+                            (false, false)
+                        });
+                        self.painted(range, &mut |paint| {
+                            let mut asked = HashSet::new();
+                            let corner = paint.origin - 256.0;
+                            // Only cells that would have shown it are told.
+                            for &(x, z) in &cells {
+                                let low = Vec2::new(x as f32, z as f32) * 32.0;
+                                if (low - corner).min_element() < 0.0 || (low - corner).max_element() >= 512.0 { continue; }
+                                if (0..64).any(|n| share.at(low + Vec2::new((n % 8) as f32 + 0.5, (n / 8) as f32 + 0.5) * 4.0) > 0.05) { asked.insert((x, z)); }
+                            }
+                            full += asked.len();
+                            paint.paint_where(texture, &|at| {
+                                let share = share.at(at);
+                                if share > 0.0 { share * beside_full(at, &cells) } else { 0.0 }
+                            }).0
+                        })
+                    }
                     "erase" => self.painted(range, &mut |paint| paint.fade_where(texture, &|at| share.at(at))),
                     _ => return Err("mode has to be paint or erase".into()),
                 };
@@ -340,11 +417,12 @@ impl World<'_, '_, '_, '_, '_> {
                     let count = paint.replace_texture_in(from, to, &|cell| {
                         let low = corner + Vec2::new((cell % 16) as f32, (cell / 16) as f32) * 32.0;
                         match &shape {
-                            Shape::Area(a, b) => low.cmplt(*b).all() && (low + 32.0).cmpgt(*a).all(),
+                            Shape::Area(a, b, _) => low.cmplt(*b).all() && (low + 32.0).cmpgt(*a).all(),
                             Shape::Brush(line, radius, _) => (0..81).any(|n| {
                                 let at = low + Vec2::new((n % 9) as f32, (n / 9) as f32) * 4.0;
                                 line.nearest(at).0 <= *radius
                             }),
+                            Shape::Stamps(stamps) => (0..1089).any(|n| stamps.share(low + Vec2::new((n % 33) as f32, (n / 33) as f32)) > 0.0),
                         }
                     }).unwrap_or(0);
                     cells += count;
@@ -386,11 +464,54 @@ impl World<'_, '_, '_, '_, '_> {
                 used.dedup();
                 used.retain(|&v| v != 0);
                 self.known(&used)?;
-                let range = Shape::Area(grid.range().0, grid.range().1).range()?;
+                let range = Shape::Area(grid.range().0, grid.range().1, 0.0).range()?;
                 let left_out = self.start(range)?;
                 let changed = self.painted(range, &mut |paint| paint.write_texels(range, &|at| grid.at(at)));
                 if !changed { return Err(format!("Nothing changed there.{left_out}")); }
                 Ok((text(format!("Textures laid.{left_out}")), STEP))
+            }
+            "set_colors" => {
+                let grid = ColorGrid::read(args)?;
+                let strength = within(args, "strength", 1.0, 0.0, 1.0)?;
+                let range = Shape::Area(grid.range().0, grid.range().1, 0.0).range()?;
+                let left_out = self.start(range)?;
+                let mut without = 0;
+                let changed = self.painted(range, &mut |paint| {
+                    if !paint.colors_ready() { without += 1; return false; }
+                    paint.color_where(range, &|at, now| grid.at(at).map_or((now, 0.0), |(color, share)| (color, share * strength)))
+                });
+                let note = if without > 0 { format!(" {without} tile(s) hold no ground colour.") } else { String::new() };
+                if !changed { return Err(format!("Nothing changed there.{note}{left_out}")); }
+                Ok((text(format!("Tinted.{note}{left_out}")), STEP))
+            }
+            "paint_texture_size" => {
+                if !crate::texture_size::allowed() { return Err("Only .ParaT maps can hold painted texture sizes".into()); }
+                use crate::texture_size::{Brush, PERCENT, label, nearest};
+                let size = |name: &str| -> Result<Option<u8>, String> {
+                    if number(args, name)?.is_none() { return Ok(None); }
+                    Ok(Some(nearest(within(args, name, 1.0, 0.25, 10.0)?)))
+                };
+                let step = match (size("size")?, args["percent"].as_i64()) {
+                    (Some(step), None) => step,
+                    (None, Some(percent)) => PERCENT.iter().position(|&p| i64::from(p) == percent)
+                        .ok_or("percent has to be one of -60, -40, -20, 0, 20, 40, 60, 80")? as u8,
+                    _ => return Err("size is missing, for example 0.5".into()),
+                };
+                let patch = within(args, "mix_patch", 20.0, 3.0, 200.0)? as u16;
+                let only = if args["only_texture"].is_null() { None } else { Some(id(&args["only_texture"], "only_texture")?) };
+                let brush = Brush { step, mix: size("mix_size")?.map(|other| (other, patch)),
+                    soft: args["soft"].as_bool().unwrap_or(true), only };
+                let mut share = Share::read(args, Shape::read(args)?)?;
+                let range = share.shape.range()?;
+                let left_out = self.start(range)?;
+                if share.limits.iter().any(Option::is_some) { share.relief = Some(self.relief(range)); }
+                share.form = self.form(args, range)?;
+                let changed = self.painted(range, &mut |paint| paint.size_dab(range, only, &|at, now| {
+                    let share = share.at(at);
+                    (share > 0.0).then(|| brush.dab(at, now, now, share))
+                }));
+                if !changed { return Err(format!("Nothing changed there.{left_out}")); }
+                Ok((text(format!("Texture size set to {}.{left_out}", label(step))), STEP))
             }
             "paint_color" => {
                 let mode = args["mode"].as_str().unwrap_or("color").to_owned();
@@ -402,6 +523,7 @@ impl World<'_, '_, '_, '_, '_> {
                 let range = share.shape.range()?;
                 let left_out = self.start(range)?;
                 if share.limits.iter().any(Option::is_some) { share.relief = Some(self.relief(range)); }
+                share.form = self.form(args, range)?;
                 let mut without = 0;
                 let changed = self.painted(range, &mut |paint| {
                     if !paint.colors_ready() { without += 1; return false; }
@@ -493,8 +615,8 @@ impl World<'_, '_, '_, '_, '_> {
 
 /// Whether a tool is one of these.
 pub fn is_mine(name: &str) -> bool {
-    matches!(name, "list_textures" | "show_textures" | "get_textures" | "paint_texture" | "replace_texture"
-        | "texture_by_rules" | "set_textures" | "paint_color")
+    matches!(name, "list_textures" | "show_textures" | "list_masks" | "get_textures" | "paint_texture" | "replace_texture"
+        | "texture_by_rules" | "set_textures" | "set_colors" | "paint_color" | "paint_texture_size")
 }
 
 #[cfg(test)]
@@ -503,7 +625,7 @@ mod tests {
 
     fn hill() -> Relief {
         // Flat up to x = 0, then 45 degrees.
-        let ground: Heights = (-20..=20).flat_map(|z| (-20..=20).map(move |x| ((x, z), (x.max(0) * 2) as f32))).collect();
+        let ground: area_ops::Heights = (-20..=20).flat_map(|z| (-20..=20).map(move |x| ((x, z), (x.max(0) * 2) as f32))).collect();
         Relief::new(&ground, (Vec2::splat(-30.0), Vec2::splat(30.0)))
     }
 
@@ -526,9 +648,19 @@ mod tests {
         let ragged = read(json!({"points": [[0, 0]], "radius": 20, "core": 0.5, "break_up": 1}));
         assert!(ragged.at(Vec2::ZERO) > 0.99);
         assert_eq!(ragged.at(Vec2::new(25.0, 0.0)), 0.0);
-        for wrong in [json!({}), json!({"points": [[0, 0]]}), json!({"points": [[0, 0]], "radius": 5, "area": [0, 0, 1, 1]}), json!({"area": [5, 0, 1, 1]})] {
+        for wrong in [json!({}), json!({"points": [[0, 0]]}), json!({"points": [[0, 0]], "radius": 5, "area": [0, 0, 1, 1]}), json!({"mask": "zug_lang_1"}),
+            json!({"area": [0, 0, 1, 1], "stamps": [[0, 0, 5]]}), json!({"area": [5, 0, 1, 1]})] {
             assert!(Shape::read(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn paint_fades_before_full_cells_and_at_the_edge_of_an_area() {
+        let full: HashSet<(i32, i32)> = [(1, 0)].into();
+        assert_eq!((beside_full(Vec2::new(31.99, 5.0), &full) < 0.01, beside_full(Vec2::new(40.0, 5.0), &full)), (true, 0.0));
+        assert_eq!((beside_full(Vec2::new(19.0, 5.0), &full), beside_full(Vec2::new(-20.0, 5.0), &full)), (1.0, 1.0));
+        let shape = Shape::read(&json!({"area": [0, 0, 100, 100], "feather": 10})).unwrap();
+        assert!((shape.share(Vec2::new(5.0, 50.0)) - 0.5).abs() < 1e-4 && shape.share(Vec2::splat(50.0)) == 1.0 && shape.share(Vec2::new(-1.0, 50.0)) == 0.0);
     }
 
     #[test]
@@ -541,6 +673,16 @@ mod tests {
         assert!((grid.at(Vec2::new(15.0, 5.0)).unwrap().1 - 0.5).abs() < 1e-4, "half towards the hole");
         assert!(grid.at(Vec2::new(25.0, 5.0)).is_none());
         assert!(Grid::read(&json!({"min_x": 0, "min_z": 0, "step": 10, "textures": [7], "rows": [[0, 1], [0, 0]]})).is_err());
+    }
+
+    #[test]
+    fn a_grid_of_colours_blends_up_to_its_edge() {
+        let grid = ColorGrid::read(&json!({"min_x": 0, "min_z": 0, "step": 10, "rows": [["#000000", "#648040", null], ["#000000", "#648040", null]]})).unwrap();
+        assert_eq!(grid.at(Vec2::new(5.0, 5.0)), Some(([50, 64, 32], 1.0)));
+        let (color, share) = grid.at(Vec2::new(15.0, 10.0)).unwrap();
+        assert!(color == [100, 128, 64] && (share - 0.5).abs() < 1e-4, "half towards the hole");
+        assert!(grid.at(Vec2::new(20.0, 5.0)).is_none() && grid.at(Vec2::new(0.0, 10.0)).is_some() && grid.at(Vec2::new(-1.0, 5.0)).is_none());
+        assert!(ColorGrid::read(&json!({"min_x": 0, "min_z": 0, "step": 10, "rows": [["#000000", "red"], ["#000000", "#000000"]]})).is_err());
     }
 
     #[test]

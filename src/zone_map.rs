@@ -132,7 +132,7 @@ mod tests {
 
     fn sample(zone: u32) -> RawArea {
         let area = RawArea::from_bytes(AreaBuilder::flat(10.0,0).build().unwrap()).unwrap();
-        let cells = [(0, CellAssign {zone: Some(zone), sky: Some(12)})].into_iter().collect();
+        let cells = [(0, CellAssign {zone: Some(zone), sky: Some(12), ..Default::default()})].into_iter().collect();
         RawArea::from_bytes(area.with_zone_sky(&cells).unwrap()).unwrap()
     }
 

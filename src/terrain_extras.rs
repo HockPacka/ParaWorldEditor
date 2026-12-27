@@ -306,7 +306,8 @@ fn make_river(state: &mut ParaWorldState, edit: &mut TerrainEdit, paint: &mut Te
 
     let surface: std::sync::Arc<Vec<[f32; 3]>> =
         std::sync::Arc::new(samples.iter().map(|p| [p.x, p.y - 0.4, p.z]).collect());
-    let half = width * 0.5 + falloff.min(4.0);
+    let half: std::sync::Arc<Vec<f32>> = std::sync::Arc::new(crate::terrain_tools::sample_widths(&edit.options.path, &edit.options.path_widths,
+        width, samples.len()).iter().map(|w| w * 0.5 + falloff.min(4.0)).collect());
     let mut tiles = 0;
     if streaming.active_map.is_some() {
         let list: Vec<_> = streaming.loaded_tiles.values()
@@ -314,8 +315,8 @@ fn make_river(state: &mut ParaWorldState, edit: &mut TerrainEdit, paint: &mut Te
             .collect();
         for (path, area, grid) in list {
             let open = edit.source.as_deref() == Some(path.as_path());
-            let changes = if open { edit.changes() } else { height_changes(&area, grid.as_deref()) };
-            let Some(after) = state.water_tool.add_river(&path, &area, &changes, surface.clone(), half)?
+            let changes = if open { crate::water_tool::unsaved(&area, edit) } else { height_changes(&area, grid.as_deref()) };
+            let Some(after) = state.water_tool.add_river(&path, &area, &changes, surface.clone(), half.clone())?
                 else { continue };
             if open { loaded.tile = Some(after.clone()); }
             streaming.replace_area(&path, &after);
@@ -323,16 +324,17 @@ fn make_river(state: &mut ParaWorldState, edit: &mut TerrainEdit, paint: &mut Te
             tiles += 1;
         }
     } else if let (Some(path), Some(area)) = (edit.source.clone(), loaded.tile.clone())
-        && let Some(after) = state.water_tool.add_river(&path, &area, &edit.changes(), surface, half)? {
+        && let Some(after) = state.water_tool.add_river(&path, &area, &crate::water_tool::unsaved(&area, edit), surface, half)? {
         loaded.tile = Some(after);
         state.water_tool.redraw.push(path);
         tiles = 1;
     }
-    Ok(format!("River over {tiles} tile(s). Ctrl+Z restores the ground; remove the water in the Water tab."))
+    state.water_tool.end_step();
+    Ok(format!("River over {tiles} tile(s). Ctrl+Z takes back the water, then the ground."))
 }
 
 /// Vertices where the edited grid differs from the heights stored in the tile.
-fn height_changes(area: &wildstar_formats::area::RawArea, grid: Option<&[f32]>) -> Vec<(usize, usize, f32)> {
+pub(crate) fn height_changes(area: &wildstar_formats::area::RawArea, grid: Option<&[f32]>) -> Vec<(usize, usize, f32)> {
     let Some(grid) = grid else { return Vec::new() };
     let mut changes = Vec::new();
     for z in 0..257 {

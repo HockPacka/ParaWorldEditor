@@ -32,7 +32,7 @@ FIRST = """ParaWorld Editor
 3. Edit terrain. Saving hands the map to the client and the server; restart the world server when the editor says so.
 Bezgelor additionally needs its game data (one button, a few minutes) and Erlang, Elixir and PostgreSQL to run.
 
-This is version 0.0.1 (Alpha). Not affiliated with NCSOFT or Carbine; no game data is included.
+This is version 0.0.2 (Alpha). Not affiliated with NCSOFT or Carbine; no game data is included.
 ParaWorld Editor is free software under the GNU Affero General Public License v3 or later (LICENSE).
 Source code, documentation and bug reports: https://github.com/HockPacka/ParaWorldEditor
 """
@@ -54,10 +54,11 @@ def main():
         shutil.copy2(os.path.join(TOOLS, name + '.py'), os.path.join(args.out, 'tools'))
     for name in SCRIPTS:
         shutil.copy2(os.path.join(TOOLS, name), os.path.join(args.out, 'tools'))
-    # The editor loads this shader from an assets folder next to the exe.
-    shaders = os.path.join(editor, 'assets', 'shaders')
-    if os.path.isdir(shaders):
-        shutil.copytree(shaders, os.path.join(args.out, 'assets', 'shaders'))
+    # The editor looks for these in an assets folder next to the exe: shaders, painting masks, script recipes.
+    for name in ('shaders', 'masks', 'recipes'):
+        folder = os.path.join(editor, 'assets', name)
+        if os.path.isdir(folder):
+            shutil.copytree(folder, os.path.join(args.out, 'assets', name))
     for name in LEGAL:
         if os.path.isfile(os.path.join(editor, name)):
             shutil.copy2(os.path.join(editor, name), args.out)

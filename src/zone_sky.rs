@@ -9,13 +9,23 @@ use std::sync::Arc;
 
 use bevy_egui::egui;
 use wildstar_formats::area::RawArea;
-use wildstar_formats::area::zone_write::CellAssign;
+use wildstar_formats::area::zone_write::{CellAssign, ZoneSkyBlocks};
 use wildstar_formats::table_write::{append_row, append_text};
 use wildstar_formats::assets::AssetIndex;
 use wildstar_formats::tbl::{Table, world_skies, world_zones};
 
+/// What is written into a cell: old blocks put back by an undo, then the assignment.
+#[derive(Default, Clone)]
+struct CellEdit {
+    base: ZoneSkyBlocks,
+    assign: CellAssign,
+}
+
+/// The blocks that cells had before a step, by tile, oldest first.
+type Before = Vec<(PathBuf, BTreeMap<usize, ZoneSkyBlocks>)>;
+
 struct TileEdit {
-    cells: BTreeMap<usize, CellAssign>,
+    cells: BTreeMap<usize, CellEdit>,
     /// The tile with the edits, and as it was before the first one.
     bytes: Vec<u8>,
     before: Arc<RawArea>,
@@ -66,6 +76,11 @@ pub struct ZoneSky {
     sky: Option<u32>,
     radius: usize,
     edits: HashMap<PathBuf, TileEdit>,
+    undo: Vec<Before>,
+    redo: Vec<Before>,
+    running: Before,
+    /// Counts the steps, for the history.
+    pub pushes: u64,
     message: String,
     new_name: String,
     new_is_sub: bool,
@@ -74,7 +89,36 @@ pub struct ZoneSky {
 impl ZoneSky {
     /// Changes with the content of the edits, 0 for none.
     pub fn mark(&self) -> u64 { crate::file_menu::mark(self.edits.iter().map(|(p, e)| (p, &e.bytes))) }
-    pub fn forget(&mut self) { self.edits.clear(); }
+    pub fn forget(&mut self) {
+        self.edits.clear();
+        for steps in [&mut self.undo, &mut self.redo] { steps.clear(); }
+        self.running.clear();
+    }
+
+    /// File what was changed since the last call as one undo step.
+    pub fn end_step(&mut self) {
+        if self.running.is_empty() { return; }
+        self.undo.push(std::mem::take(&mut self.running));
+        if self.undo.len() > 64 { self.undo.remove(0); }
+        self.redo.clear();
+        self.pushes += 1;
+    }
+
+    /// Put old blocks back into a tile, as a part of the running step.
+    fn put_back(&mut self, path: &Path, area: &RawArea, cells: BTreeMap<usize, ZoneSkyBlocks>) -> Result<RawArea, String> {
+        let after = crate::data_tool::reread(area, area.with_zone_sky_blocks(&cells)?)?;
+        let edit = tile_edit(&mut self.edits, path, area);
+        let mut before = BTreeMap::new();
+        for (i, blocks) in cells {
+            if let Some(cell) = &area.cells[i] { before.insert(i, cell.zone_sky_blocks(blocks.sky.is_some(), blocks.zone.is_some())); }
+            let now = edit.cells.entry(i).or_default();
+            if blocks.sky.is_some() { (now.base.sky, now.assign.sky, now.assign.corners) = (blocks.sky, None, [None; 4]); }
+            if blocks.zone.is_some() { (now.base.zone, now.assign.zone) = (blocks.zone, None); }
+        }
+        edit.bytes = after.original.clone();
+        self.running.push((path.to_owned(), before));
+        Ok(after)
+    }
 
     pub fn navigation(&mut self, ui: &mut egui::Ui) {
         let before = self.page;
@@ -122,12 +166,33 @@ impl ZoneSky {
         (data.kind, data.zone) = old;
     }
 
-    /// Give every cell of a tile the same sky.
-    pub fn set_sky(&mut self, path: &Path, area: &RawArea, sky: u32) -> Result<RawArea, String> {
-        let cells = (0..256).filter(|&i| area.cells[i].is_some())
-            .map(|i| (i, CellAssign { zone: None, sky: Some(sky) })).collect();
-        assign(&mut self.edits, path, area, cells)
+    /// Change zones and skies of single cells of a tile.
+    pub fn set_cells(&mut self, path: &Path, area: &RawArea, cells: BTreeMap<usize, CellAssign>) -> Result<RawArea, String> {
+        assign(&mut self.edits, &mut self.running, path, area, cells)
     }
+
+    /// Read the tables again: a zone was made or changed elsewhere.
+    pub fn reload(&mut self) { self.catalog = None; }
+
+    /// A new zone or sub zone in the game folder's tables, shown in the lists of the open map.
+    pub fn add_zone(&mut self, index: &AssetIndex, game: &Path, name: &str, parent: Option<u32>) -> Result<u32, String> {
+        let id = create_zone(index, game, name, parent)?;
+        self.map.created.insert(id);
+        self.catalog = None;
+        Ok(id)
+    }
+
+    /// All zones as (id, parent, name), parents first.
+    pub fn zones(&mut self, index: &AssetIndex) -> Result<impl Iterator<Item = (u32, u32, &str)>, String> {
+        zone_names(self, Some(index)).ok_or("The zone tables could not be read")?;
+        Ok(self.catalog.iter().flat_map(|c| c.zones.iter().map(|(_, z)| (z.id, z.parent, z.name.as_str()))))
+    }
+
+    /// What the zone tables say beside the names; after `zones` or `zone_names`.
+    pub fn zone_facts(&self) -> Option<&crate::zone_content::Content> { self.catalog.as_ref().map(|c| &c.info) }
+
+    /// Sound kits and the zones that use them.
+    pub fn kits(&self) -> &[(u32, String)] { self.catalog.as_ref().map_or(&[], |c| &c.kits) }
 
     /// The zone chosen in the list, if any.
     pub fn chosen_zone(&self) -> Option<u32> {
@@ -136,7 +201,7 @@ impl ZoneSky {
 
     pub(crate) fn restored_tile(&self, path: &Path, area: &RawArea) -> Option<Result<RawArea, String>> {
         let edit = self.edits.get(path)?;
-        Some(area.with_zone_sky(&edit.cells).and_then(RawArea::from_bytes))
+        Some(written(area, &edit.cells).and_then(RawArea::from_bytes))
     }
 
     /// Apply the assignments to composed tiles, and add edited tiles that have
@@ -170,8 +235,58 @@ impl ZoneSky {
     }
 }
 
-fn patch(bytes: &[u8], cells: &BTreeMap<usize, CellAssign>) -> Result<Vec<u8>, String> {
-    RawArea::from_bytes(bytes.to_vec())?.with_zone_sky(cells)
+fn patch(bytes: &[u8], cells: &BTreeMap<usize, CellEdit>) -> Result<Vec<u8>, String> {
+    written(&RawArea::from_bytes(bytes.to_vec())?, cells)
+}
+
+fn written(area: &RawArea, cells: &BTreeMap<usize, CellEdit>) -> Result<Vec<u8>, String> {
+    let assigns = cells.iter().map(|(&i, c)| (i, c.assign)).collect();
+    if cells.values().all(|c| c.base == ZoneSkyBlocks::default()) { return area.with_zone_sky(&assigns); }
+    let bases = cells.iter().map(|(&i, c)| (i, c.base.clone())).collect();
+    RawArea::from_bytes(area.with_zone_sky_blocks(&bases)?)?.with_zone_sky(&assigns)
+}
+
+/// The loaded tiles in memory, whether one is open for editing, and their low corners.
+pub fn tiles(edit: &crate::terrain_edit::TerrainEdit, streaming: &crate::streaming::WorldStreaming, loaded: &crate::LoadedArea)
+    -> Vec<(PathBuf, Arc<RawArea>, bool, bevy::math::Vec2)> {
+    let open = edit.source.as_deref();
+    let bound = |path: &Path| open == Some(path) && (streaming.active_map.is_none() || streaming.bound_tile.is_some());
+    if streaming.active_map.is_none() {
+        return edit.source.clone().zip(loaded.tile.clone()).map(|(path, area)| (path, Arc::new(area), true, edit.origin - 256.0)).into_iter().collect();
+    }
+    streaming.loaded_tiles.iter().map(|(c, t)| (t.path.clone(), t.raw_area.clone(), bound(&t.path),
+        bevy::math::Vec2::from_array(c.world_origin()))).collect()
+}
+
+/// Show a tile whose zones or skies were changed.
+pub fn put(path: &Path, after: RawArea, open: bool, streaming: &mut crate::streaming::WorldStreaming, loaded: &mut crate::LoadedArea) {
+    streaming.replace_area(path, &after);
+    if open { loaded.tile = Some(after); }
+}
+
+/// Take the last change of zones or skies of whole cells back, or bring it again.
+pub fn step(forward: bool, state: &mut crate::ParaWorldState, edit: &crate::terrain_edit::TerrainEdit,
+    streaming: &mut crate::streaming::WorldStreaming, loaded: &mut crate::LoadedArea) -> crate::history::Outcome {
+    use crate::history::Outcome;
+    let tool = &mut state.zone_sky;
+    tool.end_step();
+    let Some(group) = (if forward { tool.redo.pop() } else { tool.undo.pop() }) else { return Outcome::Gone };
+    let there = tiles(edit, streaming, loaded);
+    if !group.iter().all(|(path, _)| there.iter().any(|t| &t.0 == path)) {
+        if forward { tool.redo.push(group) } else { tool.undo.push(group) }
+        return Outcome::Blocked;
+    }
+    for (path, cells) in group.into_iter().rev() {
+        // Read again: a tile can be in the step twice.
+        let Some((_, area, open, _)) = tiles(edit, streaming, loaded).into_iter().find(|t| t.0 == path) else { continue };
+        match tool.put_back(&path, &area, cells) {
+            Ok(after) => put(&path, after, open, streaming, loaded),
+            Err(error) => tool.message = error,
+        }
+    }
+    let inverse = std::mem::take(&mut tool.running);
+    if forward { tool.undo.push(inverse) } else { tool.redo.push(inverse) }
+    Outcome::Done
 }
 
 /// The cells a change covers: a square around `centre`, or all of them.
@@ -351,19 +466,25 @@ fn sky_targets(area: &RawArea, ids: &BTreeSet<u32>, sky: u32) -> (BTreeMap<usize
             }
         }
         if inside && outside { mixed += 1; }
-        if inside && !outside { cells.insert(i, CellAssign { zone: None, sky: Some(sky) }); }
+        if inside && !outside { cells.insert(i, CellAssign { sky: Some(sky), ..Default::default() }); }
     }
     (cells, mixed)
 }
 
-fn assign(edits: &mut HashMap<PathBuf, TileEdit>, path: &Path, area: &RawArea,
+fn tile_edit<'a>(edits: &'a mut HashMap<PathBuf, TileEdit>, path: &Path, area: &RawArea) -> &'a mut TileEdit {
+    edits.entry(path.to_owned()).or_insert_with(|| TileEdit {
+        cells: BTreeMap::new(), bytes: Vec::new(), before: Arc::new(area.clone()),
+    })
+}
+
+fn assign(edits: &mut HashMap<PathBuf, TileEdit>, running: &mut Before, path: &Path, area: &RawArea,
     cells: BTreeMap<usize, CellAssign>) -> Result<RawArea, String> {
     if cells.is_empty() { return Err("No editable cells selected.".into()); }
-    let after = RawArea::from_bytes(area.with_zone_sky(&cells)?)?;
-    let edit = edits.entry(path.to_owned()).or_insert_with(|| TileEdit {
-        cells: BTreeMap::new(), bytes: Vec::new(), before: Arc::new(area.clone()),
-    });
-    for (i, a) in cells { edit.cells.entry(i).or_default().merge(a); }
+    let after = crate::data_tool::reread(area, area.with_zone_sky(&cells)?)?;
+    running.push((path.to_owned(), cells.iter().filter_map(|(&i, a)|
+        Some((i, area.cells[i].as_ref()?.zone_sky_blocks(a.sets_sky(), a.zone.is_some())))).collect()));
+    let edit = tile_edit(edits, path, area);
+    for (i, a) in cells { edit.cells.entry(i).or_default().assign.merge(a); }
     edit.bytes = after.original.clone();
     Ok(after)
 }
@@ -689,13 +810,13 @@ pub fn panel(ui: &mut egui::Ui, this: &mut ZoneSky, selected: &mut usize,
                     ] {
                         if title != "Zone only" && this.page != Page::Sky { continue; }
                         if ui.add_enabled(enabled && !targets.is_empty(), egui::Button::new(title)).clicked() {
-                            requested = Some(targets.iter().map(|&i| (i, CellAssign {zone,sky})).collect());
+                            requested = Some(targets.iter().map(|&i| (i, CellAssign {zone,sky,..Default::default()})).collect());
                         }
                     }
                 });
             });
             if let Some(cells) = requested {
-                match assign(&mut this.edits, path, area, cells) {
+                match assign(&mut this.edits, &mut this.running, path, area, cells) {
                     Ok(after) => {
                         change = Some(Change::Assigned(after));
                         this.message = "Cells assigned. Save with Ctrl+S.".into();
@@ -727,7 +848,7 @@ pub fn panel(ui: &mut egui::Ui, this: &mut ZoneSky, selected: &mut usize,
                     skipped += mixed;
                     let n = cells.len();
                     if n == 0 { continue; }
-                    match assign(&mut this.edits, file, raw, cells) {
+                    match assign(&mut this.edits, &mut this.running, file, raw, cells) {
                         Ok(after) => {
                             count += n;
                             if file == path { change = Some(Change::Assigned(after)); }
@@ -741,6 +862,8 @@ pub fn panel(ui: &mut egui::Ui, this: &mut ZoneSky, selected: &mut usize,
         }
         if this.page == Page::Zones && this.edits.contains_key(path) && ui.small_button("Revert cell assignments on this tile").clicked()
             && let Some(edit) = this.edits.remove(path) {
+            this.running.push((path.to_owned(), edit.cells.iter().filter_map(|(&i, c)| Some((i, area.cells[i].as_ref()?
+                .zone_sky_blocks(c.assign.sets_sky() || c.base.sky.is_some(), c.assign.zone.is_some() || c.base.zone.is_some())))).collect()));
             this.message = "Reverted this tile in memory.".into();
             change = Some(Change::Reverted(edit.before));
         }
@@ -761,7 +884,7 @@ mod tests {
         use crate::data_tool::{zone_at_point, DataKind, DataTool};
         use wildstar_formats::area::builder::AreaBuilder;
         let area = RawArea::from_bytes(AreaBuilder::flat(10.0,0).build().unwrap()).unwrap();
-        let base = BTreeMap::from([(0,CellAssign { zone: Some(12), sky: Some(620) })]);
+        let base = BTreeMap::from([(0,CellAssign { zone: Some(12), sky: Some(620), ..Default::default() })]);
         let area = RawArea::from_bytes(area.with_zone_sky(&base).unwrap()).unwrap();
         let mut edit = crate::terrain_edit::TerrainEdit::default();
         edit.load(Path::new("T.4040.area"), &area, Vec2::splat(256.0));
@@ -800,11 +923,11 @@ mod tests {
         let mut editor = ZoneSky::default();
         let path = Path::new("test.area");
         let cells = [(0, 10), (1, 11), (2, 20)].into_iter().map(|(i, id)|
-            (i, CellAssign { zone: Some(id), sky: Some(5) })).collect();
-        let assigned = assign(&mut editor.edits, path, &area, cells).unwrap();
+            (i, CellAssign { zone: Some(id), sky: Some(5), ..Default::default() })).collect();
+        let assigned = editor.set_cells(path, &area, cells).unwrap();
         let (only_parent, _) = sky_targets(&assigned, &BTreeSet::from([10]), 99);
         assert_eq!(only_parent.len(), 1);
-        let after = assign(&mut editor.edits, path, &assigned, only_parent).unwrap();
+        let after = editor.set_cells(path, &assigned, only_parent).unwrap();
         let restored = editor.restored_tile(path, &area).unwrap().unwrap();
         assert_eq!(after.original, restored.original);
         let mut saved = Vec::new();
@@ -815,6 +938,18 @@ mod tests {
             assert_eq!(zone_at(cell), Some(zone));
             assert_eq!(cell.sky_ids().unwrap()[0][3], sky);
         }
+        // Back by one step: as it was, in the tile and in what is saved.
+        editor.end_step();
+        let changed: BTreeSet<usize> = editor.undo[0].iter().flat_map(|(_, c)| c.keys().copied()).collect();
+        assert_eq!((editor.pushes, changed), (1, BTreeSet::from([0, 1, 2])));
+        let mut now = after.clone();
+        for (_, cells) in editor.undo.pop().unwrap().into_iter().rev() { now = editor.put_back(path, &now, cells).unwrap(); }
+        assert_eq!(now.original, area.original);
+        // Even over a file that was saved with the skies in it.
+        assert_eq!(editor.restored_tile(path, &after).unwrap().unwrap().original, area.original);
+        for (_, cells) in std::mem::take(&mut editor.running).into_iter().rev() { now = editor.put_back(path, &now, cells).unwrap(); }
+        assert_eq!(now.original, after.original);
+
         let mut mixed = restored;
         let cell = mixed.cells[0].as_mut().unwrap();
         cell.blocks[28].as_mut().unwrap()[4..8].copy_from_slice(&11u32.to_le_bytes());

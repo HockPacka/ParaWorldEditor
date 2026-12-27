@@ -110,7 +110,8 @@ pub fn plan_color_edits(area:&RawArea,edits:&[ColorCellEdit])
     // A 65x65 raster includes a duplicate sample at x=64 / z=64. These
     // trailing samples belong to the next cell's first column/row. Patches
     // therefore propagate LEFT, UP and UP-LEFT from edited x=0/z=0 samples.
-    // Never guess the outermost x/z=64 boundary of an AREA tile.
+    // At the far rim of the tile there is no next cell: the extra sample
+    // follows the texel beside it, as the texture weights do.
     let mut patches=BTreeMap::<(usize,usize),Vec<u8>>::new();
     let mut seen=BTreeSet::new();
     let mut ghost=BTreeMap::<usize,BTreeMap<(usize,usize),[u8;3]>>::new();
@@ -130,7 +131,9 @@ pub fn plan_color_edits(area:&RawArea,edits:&[ColorCellEdit])
             for x in 0..COLOR_SIDE{
                 let pixel=z*COLOR_SIDE+x;
                 if !modified_rgb(&edit.before,&edit.after,pixel){continue;}
-                if x!=0 && z!=0{continue;}
+                let far_x=cx==15 && x==COLOR_SIDE-1;
+                let far_z=cz==15 && z==COLOR_SIDE-1;
+                if x!=0 && z!=0 && !far_x && !far_z{continue;}
                 let p=&edit.after[pixel*4..pixel*4+3];
                 let rgb=[p[0],p[1],p[2]];
                 if x==0 && cx>0 {
@@ -141,6 +144,21 @@ pub fn plan_color_edits(area:&RawArea,edits:&[ColorCellEdit])
                 }
                 if x==0 && z==0 && cx>0 && cz>0 {
                     ghost.entry(edit.index-17).or_default().insert((64,64),rgb);
+                }
+                if far_x {
+                    ghost.entry(edit.index).or_default().insert((64,z),rgb);
+                    if z==0 && cz>0 {
+                        ghost.entry(edit.index-16).or_default().insert((64,64),rgb);
+                    }
+                }
+                if far_z {
+                    ghost.entry(edit.index).or_default().insert((x,64),rgb);
+                    if x==0 && cx>0 {
+                        ghost.entry(edit.index-1).or_default().insert((64,64),rgb);
+                    }
+                }
+                if far_x && far_z {
+                    ghost.entry(edit.index).or_default().insert((64,64),rgb);
                 }
             }
         }
@@ -170,7 +188,9 @@ pub fn plan_color_edits(area:&RawArea,edits:&[ColorCellEdit])
                     for dx in 0..4{
                         let x=bx*4+dx;
                         let z=bz*4+dy;
-                        colors[dy*4+dx]=samples.get(&(x,z)).copied()
+                        // Texels past the raster repeat its last one. The old colour there
+                        // would cost the new one precision.
+                        colors[dy*4+dx]=samples.get(&(x.min(64),z.min(64))).copied()
                             .or_else(||cell.color_bc2(x.min(64),z.min(64)))
                             .ok_or("Color seam: BC2 sample unavailable")?;
                     }
@@ -279,6 +299,26 @@ mod tests{
             index:0,before:edit,after:target
         }]).unwrap();
         assert!(changes.iter().all(|(index,_,_)|*index==0));
+    }
+    #[test]
+    fn the_far_rim_of_the_tile_follows_the_painted_texel(){
+        let mut cells=vec![None;256];
+        for index in [238,239,254,255]{cells[index]=Some(populated_cell(index));}
+        let area=RawArea{version:0,compressed:false,original:Vec::new(),
+            chunks:Vec::new(),cells,lod_prefix:None};
+        let before=[255u8,0,0,165].repeat(COLOR_SIDE*COLOR_SIDE);
+        let after=[0u8,255,0,165].repeat(COLOR_SIDE*COLOR_SIDE);
+        let mut rewritten=area.clone();
+        for (index,bit,data) in plan_color_edits(&area,&[ColorCellEdit{index:255,before,after}]).unwrap(){
+            rewritten.cells[index].as_mut().unwrap().blocks[bit]=Some(data);
+        }
+        for (index,x,z) in [(255,64,0),(255,64,63),(255,0,64),(255,64,64),(239,64,64),(254,64,64)]{
+            let cell=rewritten.cells[index].as_ref().unwrap();
+            assert_eq!(cell.color_rgb565(x,z),Some([0,255,0]),"cell {index} ({x},{z})");
+            let color=cell.color_bc2(x,z).unwrap();
+            assert!(color[1]>240 && color[0]<16,"BC2 {index} ({x},{z}): {color:?}");
+        }
+        assert_eq!(rewritten.cells[239].as_ref().unwrap().color_rgb565(64,63),Some([255,0,0]));
     }
     #[test]
     fn color_seam_refuses_missing_neighbour_color_data(){

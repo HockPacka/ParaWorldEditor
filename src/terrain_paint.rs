@@ -1,5 +1,6 @@
 //! Native WildStar AREA terrain splat and RGB editor with guarded native Save As.
 //! Block 19/20 weight encoding and multi-AREA boundary writes remain unavailable.
+use crate::texture_size;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use std::collections::{HashMap, HashSet};
@@ -124,6 +125,8 @@ pub enum ColorMode {
     Overlay,
     Saturate,
     Desaturate,
+    /// Not a colour: the painted texture size.
+    Size(texture_size::Brush),
 }
 
 #[derive(Clone)]
@@ -329,7 +332,7 @@ impl TerrainPaint {
         let first = start / 4;
         if source == 0 {
             for (px, &a) in out.chunks_exact_mut(4).zip(&self.alpha_bit13[first..]) {
-                px[3] = a;
+                px[3] = texture_size::with(a, texture_size::of(px[3]));
             }
             return;
         }
@@ -338,7 +341,7 @@ impl TerrainPaint {
             if pixel[..3] == self.baseline_colors[i * 4..i * 4 + 3] {
                 pixel[..3].copy_from_slice(&rgb[i * 3..i * 3 + 3]);
             }
-            pixel[3] = self.alpha_bit13[i];
+            pixel[3] = texture_size::with(self.alpha_bit13[i], texture_size::of(pixel[3]));
         }
     }
     /// Read-only source switch. Preserve alpha from the original BC2 blocks
@@ -508,9 +511,17 @@ impl TerrainPaint {
                     }).unwrap_or([128; 3]);
                     color[..3].copy_from_slice(&rgb);
                 }
+                let near = pixel_offset(cell, x.min(CELL_SIDE - 1), z.min(CELL_SIDE - 1), CELL_SIDE);
+                let sized = border_owner(cell, x, z).map_or(near, |(_, src)| src);
+                color[3] = texture_size::with(color[3], texture_size::of(self.colors[sized + 3]));
                 if let Some((owner, src)) = border_owner(cell, x, z) {
                     if self.color_present[owner] && self.colors[src..src + 3] != self.baseline_colors[src..src + 3] {
                         color[..3].copy_from_slice(&self.colors[src..src + 3]);
+                    }
+                } else {
+                    // At the rim of the tile the edge follows a painted texel beside it, as the weights do.
+                    if self.color_present[cell] && self.colors[near..near + 3] != self.baseline_colors[near..near + 3] {
+                        color[..3].copy_from_slice(&self.colors[near..near + 3]);
                     }
                 }
                 out[at..at + 4].copy_from_slice(&color);
@@ -708,39 +719,11 @@ impl TerrainPaint {
         self.ready() && self.present.iter().any(|&p| p)
             && self.slots.iter().zip(&self.present).all(|(s, &p)| !p || s.iter().all(|&v| v == 0))
     }
-    fn can_take(&self, cell: usize, id: u32) -> bool {
+    pub fn can_take(&self, cell: usize, id: u32) -> bool {
         self.slots[cell].contains(&id) || self.free_slot(cell).is_some()
     }
     /// Cells under the last strokes that already show four other textures.
     pub fn full_cells(&self) -> usize { self.full_cells.len() }
-    /// Like `ensure_cell_layer_slot`, but when the cell is full the slot whose
-    /// texture shows least gives way (never one in `placed`). Its weight goes to
-    /// the other slots.
-    fn claim_cell_layer_slot(&mut self, cell: usize, id: u32, placed: &HashSet<(usize, u32)>) -> Option<usize> {
-        if let Some(slot) = self.ensure_cell_layer_slot(cell, id) { return Some(slot); }
-        if id == 0 || cell >= 256 || !self.present[cell] { return None; }
-        let mut total = [0u64; 4];
-        for z in 0..CELL_SIDE {
-            let start = pixel_offset(cell, 0, z, CELL_SIDE);
-            for texel in self.weights[start..start + CELL_SIDE * 4].chunks_exact(4) {
-                for s in 0..4 { total[s] += u64::from(texel[s]); }
-            }
-        }
-        let slot = (0..4).filter(|&s| !placed.contains(&(cell, self.slots[cell][s]))).min_by_key(|&s| total[s])?;
-        for z in 0..CELL_SIDE {
-            let start = pixel_offset(cell, 0, z, CELL_SIDE);
-            for texel in self.weights[start..start + CELL_SIDE * 4].chunks_exact_mut(4) {
-                if texel[slot] > 0 {
-                    let next = normalize_channel([texel[0], texel[1], texel[2], texel[3]], slot, 0);
-                    texel.copy_from_slice(&next);
-                }
-            }
-        }
-        self.slots[cell][slot] = id;
-        self.full_cells.remove(&cell);
-        self.rebuild_pending = true;
-        Some(slot)
-    }
     fn ensure_cell_layer_slot(&mut self, cell: usize, id: u32) -> Option<usize> {
         if id == 0 || cell >= 256 || !self.present[cell] {
             return None;
@@ -781,7 +764,23 @@ impl TerrainPaint {
         self.clutter_weight_at(cell, local.x as usize % CELL_SIDE, local.y as usize % CELL_SIDE, slot)
             .unwrap_or(0.0)
     }
+    /// Whether no other texture shows more than `id` at a sample of a cell.
+    fn is_strongest(&self, id: u32, cell: usize, x: usize, z: usize) -> bool {
+        let weight = |slot| self.clutter_weight_at(cell, x, z, slot).unwrap_or(0.0);
+        self.slots[cell].iter().position(|&v| v == id)
+            .is_some_and(|slot| weight(slot) > 0.0 && (0..4).all(|other| weight(other) <= weight(slot)))
+    }
     /// The textures and their shares at a world position of this tile.
+    /// The ground colour at a place; none where the tile holds none.
+    pub fn color_at(&self, world: Vec2) -> Option<[u8; 3]> {
+        if !self.colors_ready() { return None; }
+        self.cell_at(world)?;
+        let local = (world - self.origin + Vec2::splat(256.0)) * 2.0;
+        let (x, z) = (local.x as usize, local.y as usize);
+        if x >= MAP_SIDE || z >= MAP_SIDE { return None; }
+        let off = (z * MAP_SIDE + x) * 4;
+        Some([self.colors[off], self.colors[off + 1], self.colors[off + 2]])
+    }
     pub fn texel_at(&self, world: Vec2) -> Option<[(u32, f32); 4]> {
         let cell = self.cell_at(world)?;
         let local = (world - self.origin + Vec2::splat(256.0)) * 2.0;
@@ -816,7 +815,8 @@ impl TerrainPaint {
                 let Some((rgba, blend)) = source(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5)
                     else { continue };
                 let off = (z * MAP_SIDE + x) * 4;
-                for i in 0..4 {
+                // Alpha belongs to the cell and cannot be saved changed.
+                for i in 0..3 {
                     let old = self.colors[off + i] as f32;
                     let next = (old + (rgba[i] as f32 - old) * blend.clamp(0.0, 1.0)).round() as u8;
                     if next != self.colors[off + i] { self.colors[off + i] = next; changed = true; }
@@ -830,59 +830,185 @@ impl TerrainPaint {
         changed
     }
 
-    /// Lay copied textures over this tile. `source` gives the textures for a
-    /// world position and how far they replace what is there. Part of a stroke.
-    pub fn write_texels(&mut self, (low, high): (Vec2, Vec2),
+    /// Set the texture size: `source` gives the step for a world position. Part of a stroke.
+    pub fn size_where(&mut self, range: (Vec2, Vec2), source: &dyn Fn(Vec2) -> Option<u8>) -> bool {
+        self.size_dab(range, None, &|at, _| source(at))
+    }
+
+    /// The same, knowing the step that lies there, and only where the texture `only` is the strongest.
+    pub fn size_dab(&mut self, (low, high): (Vec2, Vec2), only: Option<u32>, source: &dyn Fn(Vec2, u8) -> Option<u8>) -> bool {
+        if !self.colors_ready() || !texture_size::allowed() { return false; }
+        self.begin();
+        let start = self.origin - Vec2::splat(256.0);
+        let clamp = |v: f32| (v * 2.0).clamp(0.0, MAP_SIDE as f32) as usize;
+        let mut changed = false;
+        for z in clamp(low.y - start.y)..clamp(high.y - start.y + 0.5) {
+            for x in clamp(low.x - start.x)..clamp(high.x - start.x + 0.5) {
+                let cell = z / CELL_SIDE * 16 + x / CELL_SIDE;
+                if !self.color_present[cell] || only.is_some_and(|id| !self.is_strongest(id, cell, x % CELL_SIDE, z % CELL_SIDE)) { continue; }
+                let now = texture_size::of(self.colors[(z * MAP_SIDE + x) * 4 + 3]);
+                let Some(step) = source(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5, now) else { continue };
+                let alpha = &mut self.colors[(z * MAP_SIDE + x) * 4 + 3];
+                let next = texture_size::with(*alpha, step);
+                changed |= next != *alpha;
+                *alpha = next;
+            }
+        }
+        if changed {
+            self.colors_revision = self.colors_revision.wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn sizes_changed(&self) -> bool {
+        self.colors_ready() && self.colors.chunks_exact(4).zip(self.baseline_colors.chunks_exact(4))
+            .any(|(now, was)| texture_size::of(now[3]) != texture_size::of(was[3]))
+    }
+
+    /// Lay textures over this tile. `source` gives the textures for a world
+    /// position and how far they replace what is there. Part of a stroke.
+    /// They come even into a cell that shows four others: the least visible
+    /// of those make room.
+    pub fn write_texels(&mut self, range: (Vec2, Vec2),
+        source: &dyn Fn(Vec2) -> Option<([(u32, f32); 4], f32)>) -> bool {
+        self.lay_texels(range, true, source)
+    }
+
+    /// The same for a copy: a cell where more than four textures meet keeps the
+    /// four that show most, old or new.
+    pub fn write_copy(&mut self, range: (Vec2, Vec2),
+        source: &dyn Fn(Vec2) -> Option<([(u32, f32); 4], f32)>) -> bool {
+        self.lay_texels(range, false, source)
+    }
+
+    fn lay_texels(&mut self, (low, high): (Vec2, Vec2), new_first: bool,
         source: &dyn Fn(Vec2) -> Option<([(u32, f32); 4], f32)>) -> bool {
         if !self.ready() { return false; }
         self.begin();
         let start = self.origin - Vec2::splat(256.0);
         let clamp = |v: f32| (v * 2.0).clamp(0.0, MAP_SIDE as f32) as usize;
+        let (x0, x1) = (clamp(low.x - start.x), clamp(high.x - start.x + 0.5));
+        let (z0, z1) = (clamp(low.y - start.y), clamp(high.y - start.y + 0.5));
+        if x0 >= x1 || z0 >= z1 { return false; }
         let mut changed = false;
-        // Textures this call already put into a cell; they are not pushed out again.
-        let mut placed: HashSet<(usize, u32)> = HashSet::new();
-        for z in clamp(low.y - start.y)..clamp(high.y - start.y + 0.5) {
-            for x in clamp(low.x - start.x)..clamp(high.x - start.x + 0.5) {
-                let cell = z / CELL_SIDE * 16 + x / CELL_SIDE;
+        for cz in z0 / CELL_SIDE..=(z1 - 1) / CELL_SIDE {
+            for cx in x0 / CELL_SIDE..=(x1 - 1) / CELL_SIDE {
+                let cell = cz * 16 + cx;
                 if !self.present[cell] { continue; }
-                let Some((layers, blend)) = source(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5)
-                    else { continue };
-                if blend <= 0.0 { continue; }
-                let off = (z * MAP_SIDE + x) * 4;
-                let mut wanted: Vec<(u32, f32)> = (0..4)
-                    .map(|i| (self.slots[cell][i], self.weights[off + i] as f32 / 255.0 * (1.0 - blend)))
-                    .collect();
-                for (id, share) in layers {
-                    if id == 0 || share <= 0.0 { continue; }
-                    match wanted.iter_mut().find(|w| w.0 == id) {
-                        Some(found) => found.1 += share * blend,
-                        None => wanted.push((id, share * blend)),
-                    }
-                }
-                let mut next = [0.0_f32; 4];
-                for (id, share) in wanted {
-                    if id == 0 || share < 0.02 { continue; }
-                    // A copy brings its textures even into a cell that shows four others:
-                    // the least visible one makes room.
-                    if let Some(slot) = self.claim_cell_layer_slot(cell, id, &placed) {
-                        placed.insert((cell, id));
-                        next[slot] += share;
-                    }
-                }
-                let total: f32 = next.iter().sum();
-                if total <= 0.0 { continue; }
-                let mut bytes = next.map(|v| (v / total * 255.0) as u8);
-                let largest = (0..4).max_by_key(|&i| bytes[i]).unwrap_or(0);
-                bytes[largest] += (255 - bytes.iter().map(|&v| v as u16).sum::<u16>()) as u8;
-                if self.weights[off..off + 4] != bytes {
-                    self.weights[off..off + 4].copy_from_slice(&bytes);
-                    changed = true;
-                }
+                changed |= self.lay_cell(cell, (cx * CELL_SIDE).max(x0)..((cx + 1) * CELL_SIDE).min(x1),
+                    (cz * CELL_SIDE).max(z0)..((cz + 1) * CELL_SIDE).min(z1), new_first, source);
             }
         }
         if changed {
             self.weights_revision = self.weights_revision.wrapping_add(1);
             self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// First what every texel of the cell should show, then the four textures
+    /// it can hold, then the weights: the result does not depend on the order.
+    fn lay_cell(&mut self, cell: usize, xs: std::ops::Range<usize>, zs: std::ops::Range<usize>, new_first: bool,
+        source: &dyn Fn(Vec2) -> Option<([(u32, f32); 4], f32)>) -> bool {
+        let start = self.origin - Vec2::splat(256.0);
+        let slots = self.slots[cell];
+        let mut texels: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+        let mut new: HashSet<u32> = HashSet::new();
+        for z in zs {
+            for x in xs.clone() {
+                let Some((layers, blend)) = source(start + Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * 0.5)
+                    else { continue };
+                let blend = blend.min(1.0);
+                if blend <= 0.0 { continue; }
+                let off = (z * MAP_SIDE + x) * 4;
+                let mut wanted: Vec<(u32, f32, f32)> = Vec::with_capacity(8);
+                let mut add = |id: u32, old: f32, share: f32| match wanted.iter_mut().find(|w| w.0 == id) {
+                    Some(found) => { found.1 += old; found.2 += share; }
+                    None => wanted.push((id, old, share)),
+                };
+                for i in 0..4 {
+                    let old = self.weights[off + i] as f32 / 255.0;
+                    if old > 0.0 { add(slots[i], old, old * (1.0 - blend)); }
+                }
+                for (id, share) in layers {
+                    if share > 0.0 { add(id, 0.0, share * blend); }
+                }
+                // What already looks like this keeps its exact weights.
+                if wanted.iter().all(|w| (w.1 - w.2).abs() < 0.6 / 255.0) { continue; }
+                wanted.retain(|w| w.1 > 0.0 || w.2 >= 0.02);
+                let total: f32 = wanted.iter().filter(|w| w.0 != 0).map(|w| w.2).sum();
+                if total <= 0.0 { continue; }
+                new.extend(layers.iter().filter(|l| l.0 != 0 && l.1 * blend >= 0.02).map(|l| l.0));
+                texels.push((off, wanted.into_iter().filter(|w| w.0 != 0 && w.2 > 0.0).map(|w| (w.0, w.2 / total)).collect()));
+            }
+        }
+        if texels.is_empty() { return false; }
+
+        // How much of the cell each texture will show. Zero is the grey of new ground.
+        let mut shows: Vec<(u32, f32)> = Vec::new();
+        let mut add = |id: u32, share: f32| match shows.iter_mut().find(|s| s.0 == id) {
+            Some(found) => found.1 += share,
+            None => shows.push((id, share)),
+        };
+        let mut next = texels.iter().peekable();
+        for z in 0..CELL_SIDE {
+            let row = pixel_offset(cell, 0, z, CELL_SIDE);
+            for off in (row..row + CELL_SIDE * 4).step_by(4) {
+                if let Some((_, wanted)) = next.next_if(|t| t.0 == off) {
+                    for &(id, share) in wanted { add(id, share); }
+                } else {
+                    for i in 0..4 {
+                        if self.weights[off + i] > 0 { add(slots[i], self.weights[off + i] as f32 / 255.0); }
+                    }
+                }
+            }
+        }
+        shows.sort_by(|a, b| (new_first && new.contains(&b.0)).cmp(&(new_first && new.contains(&a.0)))
+            .then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
+        shows.truncate(4);
+        let kept = |id: u32| shows.iter().any(|s| s.0 == id);
+        // Textures keep their slot; new ones take an empty one first.
+        let mut after = slots;
+        let mut open: Vec<usize> = (0..4).filter(|&i| !kept(slots[i]) || slots[..i].contains(&slots[i])).collect();
+        open.sort_by_key(|&i| slots[i] != 0);
+        let mut open = open.into_iter();
+        for &(id, _) in shows.iter().filter(|s| s.0 != 0 && !slots.contains(&s.0)) {
+            let Some(slot) = open.next() else { break };
+            after[slot] = id;
+        }
+        let gone: Vec<usize> = (0..4).filter(|&i| after[i] != slots[i]).collect();
+        if !gone.is_empty() {
+            for z in 0..CELL_SIDE {
+                let row = pixel_offset(cell, 0, z, CELL_SIDE);
+                for texel in self.weights[row..row + CELL_SIDE * 4].chunks_exact_mut(4) {
+                    let lost: f32 = gone.iter().map(|&i| texel[i] as f32).sum();
+                    if lost == 0.0 { continue; }
+                    let mut share = [0.0; 4];
+                    for i in 0..4 { if !gone.contains(&i) { share[i] = texel[i] as f32; } }
+                    // Ground that showed nothing else gets what shows most.
+                    if share.iter().sum::<f32>() == 0.0 {
+                        share[after.iter().position(|&id| id == shows[0].0).unwrap_or(0)] = 1.0;
+                    }
+                    texel.copy_from_slice(&exact_weights(share));
+                }
+            }
+            self.slots[cell] = after;
+            self.full_cells.remove(&cell);
+            self.rebuild_pending = true;
+        }
+        let mut changed = !gone.is_empty();
+        for (off, wanted) in texels {
+            let mut share = [0.0_f32; 4];
+            for (id, part) in wanted {
+                if let Some(slot) = after.iter().position(|&s| s == id) { share[slot] += part; }
+            }
+            if share.iter().sum::<f32>() <= 0.0 { continue; }
+            let bytes = exact_weights(share);
+            if self.weights[off..off + 4] != bytes {
+                self.weights[off..off + 4].copy_from_slice(&bytes);
+                changed = true;
+            }
         }
         changed
     }
@@ -1354,6 +1480,15 @@ impl TerrainPaint {
                 let amount=(power.abs().clamp(0.0,2.0)*dt.clamp(0.0,0.1)*15.0*inf)
                     .clamp(0.0,1.0);
                 if amount<=0.0{continue;}
+                if let ColorMode::Size(brush)=self.color_mode {
+                    if brush.only.is_some_and(|id| !self.is_strongest(id,cell,x%64,z%64)) {continue;}
+                    let now=texture_size::of(self.colors[off+3]);
+                    let before=self.stroke.as_ref().and_then(|s|s.colors.get(off+3)).map_or(now,|&a|texture_size::of(a));
+                    let at=self.origin-Vec2::splat(256.0)+Vec2::new(x as f32+0.5,z as f32+0.5)*0.5;
+                    let next=brush.dab(at,before,now,inf);
+                    if next!=now {self.colors[off+3]=texture_size::with(self.colors[off+3],next); changed=true;}
+                    continue;
+                }
                 let original=[self.colors[off],self.colors[off+1],self.colors[off+2]];
                 let target=match self.color_mode{
                     ColorMode::Color=>self.color,
@@ -1374,6 +1509,7 @@ impl TerrainPaint {
                         [lum,lum,lum]
                     },
                     ColorMode::Erase=>[self.baseline_colors[off],self.baseline_colors[off+1],self.baseline_colors[off+2]],
+                    ColorMode::Size(_)=>original,
                     ColorMode::Smooth=>{
                         let mut sum=[0u32;3];
                         let mut count=0u32;
@@ -1438,7 +1574,8 @@ impl TerrainPaint {
                 for x in 0..64{
                     let off=((cz+z)*MAP_SIDE+cx+x)*4;
                     before.extend_from_slice(&self.baseline_colors[off..off+4]);
-                    after.extend_from_slice(&self.colors[off..off+4]);
+                    after.extend_from_slice(&self.colors[off..off+3]);
+                    after.push(self.baseline_colors[off+3]);
                 }
             }
             if before!=after{
@@ -1471,7 +1608,11 @@ impl TerrainPaint {
                 for x in 0..64 {
                     let off=((cz+z)*MAP_SIDE+cx+x)*4;
                     before.extend_from_slice(&self.baseline[off..off+4]);
-                    after.extend_from_slice(&self.weights[off..off+4]);
+                    // Weights as they came from a file can miss 255 by their rounding,
+                    // and undo brings them back: they must not stop the whole cell.
+                    let now=&self.weights[off..off+4];
+                    if now==&self.baseline[off..off+4] {after.extend_from_slice(now);}
+                    else {after.extend_from_slice(&whole(now));}
                 }
             }
             if changed_slots || before!=after {
@@ -1704,7 +1845,8 @@ pixel ({x},{z}), layer {channel}"
             })
         }else{(Vec::new(),0)};
         patches.extend(color_patches);
-        if height_edits.is_empty() && patches.is_empty() && self.export_warnings.is_empty(){
+        let resized=self.sizes_changed();
+        if height_edits.is_empty() && patches.is_empty() && self.export_warnings.is_empty() && !resized{
             return Err("No height or texture changes to export".into());
         }
         let stage=if height_edits.is_empty(){
@@ -1712,7 +1854,11 @@ pixel ({x},{z}), layer {channel}"
         }else{
             RawArea::from_bytes(source.with_height_changes(height_edits)?)?
         };
-        let bytes=stage.with_cell_block_changes(&patches)?;
+        let mut bytes=stage.with_cell_block_changes(&patches)?;
+        if resized {
+            let steps:Vec<u8>=self.colors.chunks_exact(4).map(|c|texture_size::of(c[3])).collect();
+            bytes=texture_size::store(&bytes,&steps)?;
+        }
         let reread=RawArea::from_bytes(bytes.clone())?;
         if reread.cell_count()!=source.cell_count()||
             reread.prop_count()!=source.prop_count() {
@@ -2105,8 +2251,35 @@ fn sizes_of(library: &[WorldLayer], id: u32) -> Vec<(f32, u32)> {
     sizes
 }
 
+/// Weights that sum up to 255 in the same proportions.
+fn whole(weights:&[u8])->[u8;4]{
+    let mut out=[weights[0],weights[1],weights[2],weights[3]];
+    let sum=out.iter().map(|&w|w as u32).sum::<u32>();
+    if sum==255 || sum==0 {return out;}
+    for w in &mut out {*w=(*w as u32*255/sum) as u8;}
+    let rest=255-out.iter().map(|&w|w as u32).sum::<u32>();
+    let most=(0..4).max_by_key(|&i|out[i]).unwrap();
+    out[most]+=rest as u8;
+    out
+}
+
 /// Set selected channel and distribute remaining weight across the other three.
 /// For both paint and erase, the total always sums to 255.
+/// Shares as weights that are 255 in all, each rounded as little as possible.
+fn exact_weights(share: [f32; 4]) -> [u8; 4] {
+    let total: f32 = share.iter().sum();
+    let exact = share.map(|v| v / total * 255.0);
+    let mut out = exact.map(|v| v as u8);
+    let mut left = 255 - out.iter().map(|&v| v as i32).sum::<i32>();
+    let mut order = [0, 1, 2, 3];
+    order.sort_by(|&a, &b| exact[b].fract().total_cmp(&exact[a].fract()));
+    for i in order {
+        if left <= 0 { break; }
+        if share[i] > 0.0 { out[i] = out[i].saturating_add(1); left -= 1; }
+    }
+    if left > 0 && let Some(most) = (0..4).max_by(|&a, &b| exact[a].total_cmp(&exact[b])) { out[most] = out[most].saturating_add(left as u8); }
+    out
+}
 fn normalize_channel(mut rgba:[u8;4], slot:usize, goal:u8)->[u8;4]{
     let remaining=255u16-goal as u16;
     let original_sum=(0..4).filter(|&i|i!=slot).map(|i|rgba[i] as u16).sum::<u16>();
@@ -2139,6 +2312,35 @@ mod tests{
         let library = [layer(1, "a.tex", 8.0), layer(2, "A.tex", 32.0), layer(3, "a.tex", 8.0), layer(4, "b.tex", 4.0)];
         assert_eq!(sizes_of(&library, 3), [(8.0, 3), (32.0, 2)]);
         assert_eq!(sizes_of(&library, 4), [(4.0, 4)]);
+    }
+
+    #[test]
+    fn paint_taken_back_is_taken_back_in_the_file_too(){
+        use wildstar_formats::area::builder::AreaBuilder;
+        let area=RawArea::from_bytes(AreaBuilder::flat(0.0,7).build().unwrap()).unwrap();
+        // As rounding leaves them: one too many.
+        let old=[128u8,128,0,0].repeat(MAP_SIDE*MAP_SIDE);
+        let mut paint=TerrainPaint::default();
+        paint.load(&area,&old,Vec2::ZERO).unwrap();
+        for cell in &mut paint.slots {*cell=[7,8,9,0];}
+        for texel in paint.weights.chunks_exact_mut(4) {texel.copy_from_slice(&[0,0,255,0]);}
+        let (bytes,_)=paint.build_native_bytes(&area,&[]).unwrap();
+        assert!(paint.export_warnings.is_empty(),"{:?}",paint.export_warnings);
+        let painted=RawArea::from_bytes(bytes).unwrap();
+        assert_eq!(painted.cells[17].as_ref().unwrap().authoring_weights(5,5),Some([0,0,15,0]));
+        // Another working copy of the painted tile, where the old weights come back.
+        let now=paint.weights.clone();
+        let mut again=TerrainPaint::default();
+        again.load(&painted,&now,Vec2::ZERO).unwrap();
+        again.weights=old.clone();
+        for cell in &mut again.slots {*cell=[7,8,0,0];}
+        let (bytes,_)=again.build_native_bytes(&painted,&[]).unwrap();
+        assert!(again.export_warnings.is_empty(),"{:?}",again.export_warnings);
+        let back=RawArea::from_bytes(bytes).unwrap();
+        let cell=back.cells[17].as_ref().unwrap();
+        assert_eq!(cell.layers(),Some([7,8,0,0]));
+        let weights=cell.authoring_weights(5,5).unwrap();
+        assert!(weights[2]==0 && weights[0]+weights[1]==15,"{weights:?}");
     }
 
     #[test]
@@ -2274,6 +2476,23 @@ mod tests{
         assert_eq!(overlay_weights(&overlay, 15, 64, 30), None);
     }
     #[test]
+    fn colour_at_the_tile_rim_reaches_the_edge_samples() {
+        let area = sample_area();
+        let grey = [128, 128, 128, 255].repeat(SPLAT_MAP_SIDE * SPLAT_MAP_SIDE);
+        let mut paint = TerrainPaint::default();
+        paint.load(&area, &[255, 0, 0, 0].repeat(SPLAT_MAP_SIDE * SPLAT_MAP_SIDE), Vec2::ZERO).unwrap();
+        paint.load_colors(&grey, &area).unwrap();
+        // Cell 15 ends at the tile rim.
+        paint.color_present[15] = true;
+        let last = pixel_offset(15, 63, 10, CELL_SIDE);
+        paint.colors[last..last + 3].copy_from_slice(&[90, 80, 70]);
+        let mut out = Vec::new();
+        paint.upload_splat_tint(&area, 0, &mut out);
+        let edge = |z: usize| { let at = pixel_offset(15, 64, z, SPLAT_CELL_SAMPLES); [out[at], out[at + 1], out[at + 2]] };
+        assert_eq!(edge(10), [90, 80, 70]);
+        assert_eq!(edge(30), [128; 3]);
+    }
+    #[test]
     fn masked_strokes_preserve_slots_and_coverage_is_capped() {
         let mut p = TerrainPaint::default();
         let pixels = [255, 0, 0, 0].repeat(MAP_SIDE * MAP_SIDE);
@@ -2396,6 +2615,35 @@ mod tests{
         assert!(p.weights[far+p.slots[0].iter().position(|&v|v==11).unwrap()]>0);
         assert_eq!(p.weights[far..far+4].iter().map(|&v|v as u32).sum::<u32>(),255);
         assert_eq!(p.weights[far+slot],0);
+    }
+    #[test]
+    fn a_copy_keeps_the_four_textures_that_show_most(){
+        let mut p=TerrainPaint::default();
+        let mut pixels=vec![0u8;MAP_SIDE*MAP_SIDE*4];
+        for px in pixels.chunks_exact_mut(4){px[0]=255;}
+        p.load(&sample_area(),&pixels,Vec2::ZERO).unwrap();
+        p.slots[0]=[11,12,13,14];
+        for z in 0..CELL_SIDE { for x in 0..CELL_SIDE {
+            let off=(z*MAP_SIDE+x)*4;
+            p.weights[off..off+4].copy_from_slice(&[105,70,50,30]);
+        }}
+        let before=p.weights.clone();
+        let start=p.origin-Vec2::splat(256.0);
+        let whole=(start,start+Vec2::splat(32.0));
+        // The same again changes nothing, however soft its edge is.
+        assert!(!p.write_copy(whole,&|at|Some((std::array::from_fn(|i|([11,12,13,14][i],[105.,70.,50.,30.][i]/255.0)),
+            ((at.x-start.x)/32.0).clamp(0.0,1.0)))));
+        assert_eq!(p.weights,before);
+        // Half the cell shows 99, a corner of it 98: 99 comes in for the weakest, 98 does not.
+        assert!(p.write_copy(whole,&|at|{
+            let at=at-start;
+            if at.x<16.0 {None} else {Some(([(if at.max_element()>30.0&&at.y>30.0{98}else{99},1.0),(0,0.0),(0,0.0),(0,0.0)],1.0))}
+        }));
+        assert_eq!(p.slots[0],[11,12,13,99]);
+        let texel=|x:usize,z:usize|{let off=(z*MAP_SIDE+x)*4;p.weights[off..off+4].to_vec()};
+        assert_eq!(texel(40,10),[0,0,0,255]);
+        assert_eq!(texel(10,10).iter().map(|&v|v as u32).sum::<u32>(),255);
+        assert_eq!(texel(10,10)[3],0);
     }
     fn grey_tile()->(TerrainPaint,RawArea){
         let mut area=sample_area();

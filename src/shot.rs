@@ -96,7 +96,7 @@ pub fn screenshot_tool(
                 let points = crate::area_ops::rectangle(at - 200.0, at + 200.0);
                 std::sync::Arc::make_mut(&mut edit.options.masks.selection).extend(points);
                 edit.options.masks.serial += 1;
-                (state.dock_tab, state.mode) = (0, 16);
+                (state.dock_tab, state.mode) = (0, 17);
                 state.area.try_water(1.5, apply);
             }
             "ridge" | "valley" | "river" => {
@@ -200,12 +200,15 @@ pub fn paint_with_mouse(
 }
 
 /// `PARAWORLD_CLICKS=<file>`: whenever that file appears, its lines are carried out and it is
-/// deleted: `click x y`, `move x y` (window points) or `shot <png>` for the whole window.
+/// deleted: `click x y`, `double x y`, `right x y`, `move x y` (window points), `wheel <lines>`, `key <name>`,
+/// `press <name>` and `release <name>` (KeyC, ControlLeft, ...), or `shot <png>` for the whole window.
 pub fn follow_clicks(
     time: Res<Time<Real>>,
     windows: Query<Entity, With<bevy::window::PrimaryWindow>>,
     mut commands: Commands,
     mut events: MessageWriter<bevy::window::WindowEvent>,
+    mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>,
+    mut keys: MessageWriter<bevy::input::keyboard::KeyboardInput>,
     mut waiting: Local<std::collections::VecDeque<String>>,
     mut next: Local<f32>,
 ) {
@@ -223,14 +226,42 @@ pub fn follow_clicks(
     let (what, rest) = line.split_once(' ').unwrap_or((&line, ""));
     let button = |state| MouseButtonInput { button: MouseButton::Left, window, state };
     match what {
-        "click" | "move" => {
+        "click" | "move" | "double" | "right" => {
             let at: Vec<f32> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
             if let [x, y] = at[..] {
                 events.write(CursorMoved { window, position: Vec2::new(x, y), delta: None }.into());
+                if what == "right" {
+                    for state in [ButtonState::Pressed, ButtonState::Released] {
+                        events.write(MouseButtonInput { button: MouseButton::Right, window, state }.into());
+                    }
+                }
+                if what == "double" {
+                    for state in [ButtonState::Pressed, ButtonState::Released, ButtonState::Pressed, ButtonState::Released] {
+                        events.write(button(state).into());
+                    }
+                }
                 if what == "click" {
                     waiting.push_front("up".into());
                     waiting.push_front("down".into());
                 }
+            }
+        }
+        "wheel" => { wheel.write(bevy::input::mouse::MouseWheel { window, x: 0.0, y: rest.parse().unwrap_or(0.0),
+            unit: bevy::input::mouse::MouseScrollUnit::Line, phase: bevy::input::touch::TouchPhase::Moved }); }
+        "key" => {
+            waiting.push_front(format!("release {rest}"));
+            waiting.push_front(format!("press {rest}"));
+        }
+        "press" | "release" => {
+            use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
+            let known = [("KeyC", KeyCode::KeyC, Key::Character("c".into())), ("KeyX", KeyCode::KeyX, Key::Character("x".into())),
+                ("KeyV", KeyCode::KeyV, Key::Character("v".into())), ("KeyR", KeyCode::KeyR, Key::Character("r".into())),
+                ("KeyZ", KeyCode::KeyZ, Key::Character("z".into())), ("KeyG", KeyCode::KeyG, Key::Character("g".into())), ("KeyJ", KeyCode::KeyJ, Key::Character("j".into())), ("KeyL", KeyCode::KeyL, Key::Character("l".into())), ("Backspace", KeyCode::Backspace, Key::Backspace), ("Enter", KeyCode::Enter, Key::Enter),
+                ("Escape", KeyCode::Escape, Key::Escape), ("ControlLeft", KeyCode::ControlLeft, Key::Control),
+                ("ShiftLeft", KeyCode::ShiftLeft, Key::Shift), ("AltLeft", KeyCode::AltLeft, Key::Alt)];
+            if let Some((_, key_code, logical_key)) = known.into_iter().find(|k| k.0 == rest) {
+                keys.write(KeyboardInput { key_code, logical_key, text: None, repeat: false, window,
+                    state: if what == "press" { ButtonState::Pressed } else { ButtonState::Released } });
             }
         }
         "down" => { events.write(button(ButtonState::Pressed).into()); }

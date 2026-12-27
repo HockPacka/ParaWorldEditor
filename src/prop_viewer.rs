@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use wildstar_formats::assets::AssetIndex;
-use crate::{OrbitCamera, props};
+use crate::{OrbitCamera, godot_project, props};
 use crate::collections::{Collections, FAVORITES};
 use crate::thumbnails::{Thumb, Thumbnails};
 
@@ -27,6 +27,12 @@ impl PreviewInfo {
 
 #[derive(Resource)]
 pub struct PropViewer {
+    /// The scenes of the Godot project instead of the game client.
+    godot: bool,
+    /// Also scenes with nothing to see.
+    bare: bool,
+    /// What of the Godot project `paths` was made from.
+    seen: Option<(u64, bool)>,
     paths: Vec<String>,
     filtered: Vec<usize>,
     client_root: Option<PathBuf>,
@@ -60,6 +66,7 @@ pub struct PropViewer {
 impl Default for PropViewer {
     fn default() -> Self {
         Self {
+            godot: false, bare: false, seen: None,
             paths: Vec::new(), filtered: Vec::new(), client_root: None, file_count: 0,
             search: String::new(), kind: 0, page: 0,
             last_search: String::new(), last_kind: 0,
@@ -73,6 +80,7 @@ impl Default for PropViewer {
 }
 
 fn accepts(path: &str, search: &str, kind: usize) -> bool {
+    if godot_project::is_scene(path) { return path.to_lowercase().contains(search); }
     let is_m3 = path.ends_with(".m3");
     let is_i3 = path.ends_with(".i3");
     if !(is_m3 || is_i3) { return false; }
@@ -104,7 +112,7 @@ fn browse(paths: &[String], folder: &str, query: &str, kind: usize) -> (Vec<(Str
     (folders, files)
 }
 
-fn thumbnail_cell(ui: &mut egui::Ui, name: &str, thumb: Option<Thumb>, chosen: bool, edge: f32)
+pub fn thumbnail_cell(ui: &mut egui::Ui, name: &str, thumb: Option<Thumb>, chosen: bool, edge: f32)
     -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(edge, edge + 14.0), egui::Sense::click());
     if !ui.is_rect_visible(rect) { return response; }
@@ -170,6 +178,34 @@ impl PropViewer {
         self.request_reset_rotation = false;
     }
 
+    pub fn shows_scenes(&self) -> bool { self.godot }
+
+    /// What every folder of the shown source starts with.
+    fn root(&self) -> &'static str { if self.godot { "res://" } else { "" } }
+
+    /// The scenes come in while Godot still works; the open page stays.
+    fn ensure_scenes(&mut self) {
+        let now = Some((godot_project::version(), self.bare));
+        if self.seen == now { return; }
+        self.seen = now;
+        self.paths = godot_project::paths(self.bare);
+        let page = self.page;
+        self.rebuild_matches();
+        self.page = page;
+    }
+
+    fn switch(&mut self, godot: bool) {
+        self.godot = godot;
+        self.seen = None;
+        self.file_count = usize::MAX; // read the client list again
+        self.shown = None;
+        self.picked = None;
+        self.search.clear();
+        self.folder = if godot { "res://" } else { "art/prop/" }.into();
+        self.paths.clear();
+        self.rebuild_matches();
+    }
+
     fn ensure_index(&mut self, index: &AssetIndex) {
         let root = index.roots.as_ref().map(|r|r.client_data.clone());
         if root == self.client_root && self.file_count == index.file_count() {
@@ -188,7 +224,7 @@ impl PropViewer {
     fn rebuild_matches(&mut self) {
         let query = self.search.trim().to_lowercase().replace('\\', "/");
         if !self.paths.iter().any(|p| p.starts_with(&self.folder)) {
-            self.folder.clear();
+            self.folder = self.root().into();
         }
         (self.folders, self.filtered) = browse(&self.paths, &self.folder, &query, self.kind);
         self.page = 0;
@@ -223,22 +259,36 @@ impl PropViewer {
         place: &mut Option<String>, scatter: &mut Option<Vec<String>>,
     ) {
         ui.label(egui::RichText::new("Object Browser").strong());
-        let Some(index) = index else {
-            ui.label("First choose the WildStar ClientData root and let indexing finish.");
-            return;
-        };
-        self.ensure_index(index);
+        let mut godot = self.godot;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut godot, false, "WildStar");
+            ui.selectable_value(&mut godot, true, "Godot project").on_hover_text("The scenes of your own game.");
+        });
+        if godot != self.godot { self.switch(godot); }
+        if self.godot {
+            godot_project::head(ui);
+            self.ensure_scenes();
+        } else {
+            let Some(index) = index else {
+                ui.label("First choose the WildStar ClientData root and let indexing finish.");
+                return;
+            };
+            self.ensure_index(index);
+        }
         ui.horizontal(|ui| {
             ui.label("Filter");
             ui.add(egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Model name / folder").desired_width(ui.available_width().max(80.0)));
             if ui.small_button("X").clicked() { self.search.clear(); }
         });
-        ui.horizontal_wrapped(|ui| {
+        if self.godot {
+            ui.checkbox(&mut self.bare, "Also scenes without a model")
+                .on_hover_text("Effects, lights and scenes that build themselves in the game.");
+        } else { ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.kind, 0, "M3 + I3");
             ui.radio_value(&mut self.kind, 1, "M3");
             ui.radio_value(&mut self.kind, 2, "I3");
-        });
+        }); }
         let mut wanted: Option<Change> = None;
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(self.shown.is_none(), "All").clicked() && self.shown.take().is_some() {
@@ -282,7 +332,7 @@ impl PropViewer {
         let list: Vec<String> = if let Some(name) = self.shown.clone() {
             let query = self.search.trim().to_lowercase().replace('\\', "/");
             let list: Vec<String> = self.collections.models(&name).iter()
-                .filter(|p| accepts(p, &query, self.kind)).cloned().collect();
+                .filter(|p| godot_project::is_scene(p) == self.godot && accepts(p, &query, self.kind)).cloned().collect();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(selected.is_some(), egui::Button::new("Add selected object")).clicked()
                     && let Some(model) = selected {
@@ -301,10 +351,10 @@ impl PropViewer {
         // Path of the open folder; every part jumps back to it.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.small_button("All").clicked() { self.folder.clear(); }
-            let mut end = 0;
+            if ui.small_button("All").clicked() { self.folder = self.root().into(); }
+            let mut end = self.root().len();
             let mut jump = None;
-            for part in self.folder.split_terminator('/') {
+            for part in self.folder[end.min(self.folder.len())..].split_terminator('/') {
                 end += part.len() + 1;
                 ui.label("/");
                 if ui.small_button(part).clicked() { jump = Some(end); }
@@ -335,6 +385,7 @@ impl PropViewer {
             if ui.small_button(">").clicked() && self.page + 1 < pages { self.page += 1; }
         });
         ui.small(if can_place { "Click a picture, then click on the ground. Right-click: collections." }
+            else if self.godot { "Click: show large. Scenes can be placed in a .ParaT tile (File > Open .ParaT or New .ParaT map)." }
             else { "Click: show large. Placing needs a single tile (File > Edit this tile alone), not a streamed map." });
         let start = self.page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(total);

@@ -92,7 +92,7 @@ fn key(at: Vec2) -> (i32, i32) {
 }
 
 /// 1 inside the range, fading to 0 over `soft` outside it.
-fn band(value: f32, [low, high]: [f32; 2], soft: f32) -> f32 {
+pub(crate) fn band(value: f32, [low, high]: [f32; 2], soft: f32) -> f32 {
     let outside = (low - value).max(value - high).max(0.0);
     (1.0 - outside / soft).clamp(0.0, 1.0)
 }

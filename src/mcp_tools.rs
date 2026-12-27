@@ -19,16 +19,32 @@ use crate::terrain_edit::TerrainEdit;
 use crate::terrain_paint::TerrainPaint;
 
 pub mod ground;
+pub mod look;
+pub mod shape;
+mod water;
+mod form;
+mod figures;
+mod maps;
+mod own_maps;
+mod objects;
+mod judge;
+mod landforms;
 mod paint;
+mod masks;
+mod script;
+pub mod originals;
 
 pub const INSTRUCTIONS: &str = "World editor for WildStar maps. Units are metres; x and z lie on the ground, y is up. \
 Most ground lies far below zero (about -900), so read heights instead of guessing them. Start with get_status; open_zone \
 opens a map, and only the tiles around the camera are loaded, so move the camera to where you want to work. Look at the \
-result with screenshot. For texturing look at candidates with show_textures, lay the base with texture_by_rules or set_textures, \
-then paint details with paint_texture (break_up gives natural edges) and paint_color. Finished mountains, rocks and places of \
-other maps can be reused: copy_ground there, open the own map, paste_ground. Terrain, painting and objects can be taken back with undo and are only kept after save. NPC changes \
-are written to the game server's data at once and are not part of undo. Do not call save, open_zone with discard_unsaved, \
-delete_npc or delete_objects unless the user wants that.";
+result with screenshot and plan with map_view; look at models with show_models before placing them, and run check_map when a piece is finished. For a whole piece at once, a mountain with its soil or a meadow with its hollows, write a script for run_script: it calculates form, textures and colour together, preview with seeds shows variations before anything changes, and save_as keeps a good one as a recipe. By hand build landforms from large to small: make_ridge and form_ground, then weather_ground (draw_landform makes single hills, cliffs, paths and river beds with textures, colour and objects in one go), then lakes with make_lake, rivers with make_river, and make_path for roads; sculpt_layer keeps attempts apart, protect_ground guards what is finished. For texturing look at candidates with show_textures, lay the base with texture_by_rules or set_textures, \
+then paint details with paint_texture (break_up gives natural edges, on follows hollows, ridges and streams, mask stamps drawn shapes from list_masks), roads with paint_way, shores with paint_shore, \
+and finish the colour with shade_ground or your own grid with set_colors, then plant it with scatter_objects from large to small (tint fits objects to the ground) and set fences and lamps with place_along_line; \
+save_group keeps a camp or ruin for reuse. Finish a map with regions (the zones of the game: name, music, sky; create_region, paint_region, set_region_music, set_sky), people it with place_npcs, save it, then bake_minimap. Finished mountains, rocks and places of \
+other maps can be reused while the own map stays open: find_regions, view_original, copy_original, paste_ground. To paint own ground like a zone of the game, measure_style there, \
+then apply_style and compare_style. Terrain, painting, water, sky and objects can be taken back with undo and are only kept after save. NPC changes \
+are written to the game server's data at once and are not part of undo. Do not call save, create_map, create_region, set_region_music, open_zone with discard_unsaved, \
+delete_npc, delete_npcs, delete_group, delete_landform, set_texture_clutter or delete_objects unless the user wants that.";
 
 /// Points of the 2 m grid one call may change.
 const MOST_POINTS: f32 = 1_000_000.0;
@@ -61,34 +77,32 @@ pub fn list() -> Vec<Value> {
         tool("get_heights", "Ground heights on a square grid. Rows go along +z, columns along +x; null is not loaded.",
             json!({"x": n("Centre"), "z": n("Centre"), "size": n("Side in metres, default 100"),
                 "count": i("Points per side, 1 to 33, default 9")}), &["x", "z"], true, false),
-        tool("shape_terrain", "Change the ground along a point or a line. For roads and rivers give points as [x, z, height] \
-            with set_height: the height runs evenly between them.", json!({
+        tool("shape_terrain", "Change the ground along a point or a line, or in the shape of a mask. For roads and rivers give points as [x, z, height] \
+            with set_height: the height runs evenly between them.", masks::with(json!({
             "action": {"type": "string", "enum": ["raise", "lower", "set_height", "smooth", "noise"]},
             "points": line("One or more [x, z], joined by a line; with set_height also [x, z, height]"),
-            "radius": n("Metres to each side, 2 to 600"),
+            "radius": n("Metres to each side, 2 to 600; needed with points"),
             "amount": n("Metres for raise, lower and noise"), "height": n("Height for set_height where a point has none"),
             "core": n("Share of the radius with the full effect, 0 to 0.95, default 0.2; the rest fades out"),
-            "noise_size": n("Metres of one bump for noise, default 40")}), &["action", "points", "radius"], false, false),
+            "noise_size": n("Metres of one bump for noise, default 40"), "only": shape::only()})), &["action"], false, false),
         tool("set_heights", "Set the ground from a grid of heights, evenly blended between them. For whole landscapes.", json!({
             "min_x": n("Place of the first value"), "min_z": n("Place of the first value"), "step": n("Metres between values, 2 to 64"),
             "rows": {"type": "array", "description": "Rows along +z of heights along +x, at least 2 by 2; all rows equally long",
                 "items": {"type": "array", "items": {"type": "number"}}}}), &["min_x", "min_z", "step", "rows"], false, false),
         tool("list_skies", "Skies (light, fog, weather) by name, with the id for set_sky.", json!({"query": s("Words, for example whitevale")}), &[], true, false),
-        tool("set_sky", "Give all loaded tiles one sky. Not part of undo.", json!({"sky": i("Id from list_skies")}), &["sky"], false, true),
-        tool("find_models", "Model files by words in their path.", json!({"query": s("Words, for example tree pine")}), &["query"], true, false),
+        tool("find_models", "Model files by words in their path. In a .ParaT tile also the scenes (res://) of the Godot project.", json!({"query": s("Words, for example tree pine")}), &["query"], true, false),
         tool("model_sizes", "Lowest and highest corner of models at scale 1, relative to where they are placed.", json!({"models":
             {"type": "array", "minItems": 1, "maxItems": 60, "items": {"type": "string"}, "description": "Paths from find_models"}}), &["models"], true, false),
         tool("list_objects", "Placed objects around a place, the nearest first. The ids hold while the tile stays loaded.", near.clone(), &["x", "z"], true, false),
         tool("place_objects", "Place models, all as one undo step.", json!({"objects": {"type": "array", "minItems": 1, "maxItems": 500,
             "items": {"type": "object", "required": ["model", "x", "z"], "properties": {"model": s("Path from find_models"),
                 "x": n(""), "z": n(""), "y": n("Default: on the ground"), "yaw": n("Degrees around the upright axis"),
-                "pitch": n("Degrees tilted forward"), "roll": n("Degrees tilted to the side"), "scale": n("Default 1")}}}}), &["objects"], false, false),
-        tool("delete_objects", "Remove placed objects, one undo step.", json!({"ids": {"type": "array", "minItems": 1, "items": {"type": "integer"},
-            "description": "From list_objects"}}), &["ids"], false, true),
-        tool("find_creatures", "Creatures that can be placed as NPCs, by name.", json!({"query": s("Words of the name")}), &["query"], true, false),
+                "pitch": n("Degrees tilted forward"), "roll": n("Degrees tilted to the side"), "scale": n("Default 1"),
+                "tint": s("Colour laid over the model, such as #5a4a78; #808080 is neutral, darker darkens")}}}}), &["objects"], false, false),
+        tool("find_creatures", "Creatures that can be placed as NPCs, by name. Without a model it is a person whom the game dresses; the editor shows a marker for it.", json!({"query": s("Words of the name")}), &["query"], true, false),
         tool("list_npcs", "NPCs of the server around a place, the nearest first.", near, &["x", "z"], true, false),
         tool("place_npc", "Place an NPC on the ground. Saved on the server at once.", json!({"creature": i("Id from find_creatures"),
-            "x": n(""), "z": n(""), "yaw": n("Degrees"), "level": i("1 to 50, default 10")}), &["creature", "x", "z"], false, false),
+            "x": n(""), "z": n(""), "yaw": n("Degrees, 0 looks to -z, 90 to -x"), "level": i("1 to 50, default 10")}), &["creature", "x", "z"], false, false),
         tool("move_npc", "Move an NPC to another place on the ground. Saved on the server at once.", json!({"id": i("From list_npcs"),
             "x": n(""), "z": n(""), "yaw": n("Degrees, default as before")}), &["id", "x", "z"], false, true),
         tool("delete_npc", "Delete an NPC from the server. Cannot be undone.", json!({"id": i("From list_npcs")}), &["id"], false, true),
@@ -97,7 +111,15 @@ pub fn list() -> Vec<Value> {
         tool("save", "Write all changes into the game folder and hand them to client and server.", json!({}), &[], false, true),
     ];
     let at = tools.iter().position(|t| t["name"] == "find_models").unwrap_or(tools.len());
-    tools.splice(at..at, paint::list().into_iter().chain(ground::list()));
+    tools.splice(at..at, paint::list().into_iter().chain(form::list()).chain(figures::list()).chain(ground::list()).chain(originals::list()).chain(landforms::list()).chain(script::list()));
+    let at = tools.iter().position(|t| t["name"] == "get_heights").unwrap_or(tools.len());
+    tools.splice(at..at, look::list());
+    let at = tools.iter().position(|t| t["name"] == "set_heights").map_or(tools.len(), |i| i + 1);
+    tools.splice(at..at, shape::list().into_iter().chain(water::list()));
+    let at = tools.iter().position(|t| t["name"] == "place_objects").map_or(tools.len(), |i| i + 1);
+    tools.splice(at..at, objects::list());
+    maps::add_to(&mut tools);
+    own_maps::add_to(&mut tools);
     tools
 }
 
@@ -116,6 +138,11 @@ enum Await {
     Status { save: bool },
     /// The NPCs have to be read first.
     Npcs(Job),
+    /// The pictures of these models have to be drawn first.
+    Models(Vec<String>),
+    Weather(shape::Weather),
+    /// Work on another thread that answers itself.
+    Work(std::sync::Mutex<std::sync::mpsc::Receiver<Answer>>),
 }
 
 /// What the tools work on.
@@ -130,6 +157,7 @@ pub struct World<'a, 'w, 's, 'cw, 'cs> {
     pub npcs: &'a mut NpcLayer,
     pub props: &'a mut PropScene<'w, 's>,
     pub client: &'a ClientFiles,
+    pub thumbs: &'a mut crate::thumbnails::Thumbnails,
     pub commands: &'a mut Commands<'cw, 'cs>,
     /// The 3D view in pixels of the window: left, top, right, bottom.
     pub view: Option<[u32; 4]>,
@@ -208,15 +236,49 @@ fn weight(distance: f32, radius: f32, core: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn reshape(ground: &Heights, line: &Line, args: &Value) -> Result<Heights, String> {
-    let radius = needed(args, "radius")?;
-    if !(2.0..=600.0).contains(&radius) { return Err("radius has to be 2 to 600".into()); }
-    let core = within(args, "core", 0.2, 0.0, 0.95)?;
+/// Where shape_terrain works: along a line, or in the shape of masks.
+enum Spot { Line(Line, f32, f32), Stamps(masks::Stamps) }
+
+impl Spot {
+    fn read(args: &Value) -> Result<Self, String> {
+        let given = |name: &str| args.get(name).is_some_and(|v| !v.is_null());
+        if given("mask") || given("stamps") {
+            if given("points") { return Err("Give either points with a radius, or a mask with stamps".into()); }
+            return Ok(Self::Stamps(masks::Stamps::read(args)?));
+        }
+        let line = Line::read(args)?;
+        let radius = needed(args, "radius")?;
+        if !(2.0..=600.0).contains(&radius) { return Err("radius has to be 2 to 600".into()); }
+        Ok(Self::Line(line, radius, within(args, "core", 0.2, 0.0, 0.95)?))
+    }
+
+    fn first(&self) -> Vec2 { match self { Self::Line(line, ..) => line.0[0].0, Self::Stamps(stamps) => stamps.first() } }
+
+    fn range(&self) -> Result<(Vec2, Vec2), String> {
+        match self {
+            Self::Line(line, radius, _) => line.range(*radius),
+            Self::Stamps(stamps) => {
+                let (low, high) = stamps.range();
+                if ((high - low) / 2.0).element_product() > MOST_POINTS { return Err("Too much ground for one call, split it up".into()); }
+                Ok((low, high))
+            }
+        }
+    }
+
+    /// The share of the change at a place, and the height the line has there.
+    fn at(&self, at: Vec2) -> (f32, Option<f32>) {
+        match self {
+            Self::Line(line, radius, core) => { let (distance, height) = line.nearest(at); (weight(distance, *radius, *core), height) }
+            Self::Stamps(stamps) => (stamps.share(at), None),
+        }
+    }
+}
+
+fn reshape(ground: &Heights, spot: &Spot, args: &Value) -> Result<Heights, String> {
     let action = args["action"].as_str().unwrap_or_default();
     let amount = || needed(args, "amount").and_then(|a| if a.abs() <= 1000.0 { Ok(a) } else { Err("amount is too large".into()) });
     let shares: Vec<_> = ground.iter().filter_map(|(&key, &height)| {
-        let (distance, wanted) = line.nearest(area_ops::world(key));
-        let share = weight(distance, radius, core);
+        let (share, wanted) = spot.at(area_ops::world(key));
         (share > 0.0).then_some((key, height, share, wanted))
     }).collect();
     Ok(match action {
@@ -253,14 +315,7 @@ fn reshape(ground: &Heights, line: &Line, args: &Value) -> Result<Heights, Strin
 impl World<'_, '_, '_, '_, '_> {
     fn zone(&self) -> bool { self.streaming.active_map.is_some() }
 
-    fn ground(&self, at: Vec2) -> Option<f32> {
-        if !self.zone() { return self.edit.surface_height(at); }
-        let coords = ZoneTileCoords::from_world_pos(at.x, at.y);
-        if self.streaming.bound_tile == Some(coords) && self.edit.is_ready() { return self.edit.surface_height(at); }
-        let grid = self.streaming.loaded_tiles.get(&coords)?.cached_heights.as_ref()?;
-        let centre = coords.world_center();
-        crate::terrain_edit::surface_height_from(&grid.heights, &grid.present, Vec2::new(centre[0], centre[2]), at)
-    }
+    fn ground(&self, at: Vec2) -> Option<f32> { self.streaming.surface(self.edit, at) }
 
     /// The ground at `at` can be changed.
     fn workable(&mut self, at: Vec2) -> Result<(), String> {
@@ -349,10 +404,7 @@ impl World<'_, '_, '_, '_, '_> {
                 let Some(name) = self.streaming.available_maps.iter().find(|m| m.eq_ignore_ascii_case(&name)).cloned() else {
                     return done(Err(format!("No zone {name:?}, see list_zones")));
                 };
-                let path = check!(crate::file_menu::first_tile(self.client, &name));
-                self.state.area_standalone = false;
-                self.state.pending_load = Some(path.to_string_lossy().into_owned());
-                Err(Await::Ground { zone: Some(name), at: None })
+                self.enter(name)
             }
             "set_camera" => {
                 let at = check!(place(args));
@@ -391,14 +443,14 @@ impl World<'_, '_, '_, '_, '_> {
                 done(text(json!({"min_x": start.x, "min_z": start.y, "step": step, "rows": rows})))
             }
             "shape_terrain" => {
-                let line = check!(Line::read(args));
-                let radius = check!(needed(args, "radius"));
-                let (low, high) = check!(line.range(radius.clamp(0.0, 600.0)));
-                check!(self.workable(line.0[0].0));
+                let spot = check!(Spot::read(args));
+                let (low, high) = check!(spot.range());
+                check!(self.workable(spot.first()));
                 if let Some(reason) = self.edit.blocked() { return done(Err(reason.into())); }
                 let range = (area_ops::key(low - 2.0), area_ops::key(high + 2.0));
                 let ground = crate::area_tool::gather(range, self.edit, self.paint, self.streaming);
-                let new = check!(reshape(&ground, &line, args));
+                let mut new = check!(reshape(&ground, &spot, args));
+                check!(self.keep_limits(args, &mut new));
                 let changed = crate::area_tool::write_heights(&new, self.edit, self.paint, self.streaming);
                 self.finish();
                 if !changed { return done(Err("Nothing changed. The ground may be protected by a mask of the user.".into())); }
@@ -421,26 +473,6 @@ impl World<'_, '_, '_, '_, '_> {
                     .filter(|s| holds(s.1, query(args))).map(|(id, name)| json!({"id": id, "name": name})).collect();
                 done(text(json!({"found": found.len(), "skies": found.iter().take(100).collect::<Vec<_>>()})))
             }
-            "set_sky" => {
-                let sky = check!(id(&args["sky"], "sky"));
-                let index = check!(self.client.index.as_ref().ok_or("The client files are not ready"));
-                if !check!(crate::zone_sky::sky_choices(&mut self.state.zone_sky, Some(index)).ok_or("No skies found")).any(|s| s.0 == sky) {
-                    return done(Err(format!("No sky {sky}, see list_skies")));
-                }
-                if !self.zone() { return done(Err("Open a zone first".into())); }
-                let tiles: Vec<_> = self.streaming.loaded_tiles.values().map(|t| (t.path.clone(), t.raw_area.clone())).collect();
-                let open = std::path::PathBuf::from(&self.state.area_path);
-                let count = tiles.len();
-                for (path, area) in tiles {
-                    let bound = path == open && self.streaming.bound_tile.is_some();
-                    let area = if bound { self.loaded.tile.as_ref().unwrap_or(&area) } else { &area };
-                    let after = check!(self.state.zone_sky.set_sky(&path, area, sky));
-                    self.streaming.replace_area(&path, &after);
-                    if bound { self.loaded.tile = Some(after); }
-                }
-                self.state.sky_unsaved = true;
-                done(text(format!("Sky {sky} set on {count} tiles")))
-            }
             "model_sizes" => {
                 let index = check!(self.client.index.as_ref().ok_or("The client files are not ready"));
                 let models = check!(args["models"].as_array().filter(|m| m.len() <= 60).ok_or("models has to be a list of up to 60 paths"));
@@ -449,7 +481,59 @@ impl World<'_, '_, '_, '_, '_> {
                     Err(error) => json!({"model": m, "error": error}),
                 }).collect::<Vec<_>>())))
             }
+            "show_models" => {
+                let index = check!(self.client.index.as_ref().ok_or("The client files are not ready"));
+                let models = check!(args["models"].as_array().filter(|m| (1..=12).contains(&m.len())).ok_or("models has to be a list of 1 to 12 paths"));
+                let models: Vec<String> = models.iter().map(|m| m.as_str().unwrap_or_default().to_owned()).collect();
+                if let Some(wrong) = models.iter().find(|m| !crate::props::known_model(index, m)) {
+                    return done(Err(format!("No model {wrong:?}, see find_models")));
+                }
+                self.thumbs.ask(&models);
+                Err(Await::Models(models))
+            }
+            "bake_minimap" => Err(check!(self.bake_minimap(args))),
+            "create_map" => { let name = check!(self.create_map(args)); self.enter(name) }
+            "open_own_map" => Err(check!(self.open_own_map(args))),
+            name if own_maps::is_mine(name) => done(self.own_map_call(name, args).and_then(text)),
+            name if maps::is_mine(name) => match self.map_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            "weather_ground" => Err(check!(self.weather_ground(args))),
+            name if figures::is_mine(name) => match self.figure_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if form::is_mine(name) => match self.form_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if objects::is_mine(name) => match self.object_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if water::is_mine(name) => match self.water_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if shape::is_mine(name) => match self.shape_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if look::is_mine(name) => done(self.look_call(name, args)),
             name if ground::is_mine(name) => match self.ground_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if landforms::is_mine(name) => match self.landform_call(name, args) {
+                Ok(found) => Ok(found),
+                Err(error) => done(Err(error)),
+            },
+            name if originals::is_mine(name) => match self.original_call(name, args) {
+                Ok(found) => found,
+                Err(error) => done(Err(error)),
+            },
+            name if script::is_mine(name) => match self.script_call(name, args) {
                 Ok(found) => Ok(found),
                 Err(error) => done(Err(error)),
             },
@@ -463,7 +547,10 @@ impl World<'_, '_, '_, '_, '_> {
                 if words.trim().is_empty() { return done(Err("query is missing".into())); }
                 let mut found: Vec<&String> = index.files.keys()
                     .filter(|k| (k.ends_with(".m3") || k.ends_with(".i3")) && holds(k, words)).collect();
-                found.sort();
+                let scenes = if self.scenes_fit() { crate::godot_project::paths(true) } else { Vec::new() };
+                found.extend(scenes.iter().filter(|p| holds(&p.to_lowercase(), words)));
+                // Scenes of the own project first.
+                found.sort_by_key(|p| (!crate::godot_project::is_scene(p), *p));
                 done(text(json!({"found": found.len(), "models": found.iter().take(60).collect::<Vec<_>>()})))
             }
             "list_objects" => {
@@ -484,7 +571,7 @@ impl World<'_, '_, '_, '_, '_> {
                 let index = check!(self.client.index.as_ref().ok_or("The client files are not ready"));
                 let read = |object: &Value| -> Result<(String, Pose), String> {
                     let model = object["model"].as_str().unwrap_or_default();
-                    let known = [".m3", ".i3"].iter().any(|e| model.to_ascii_lowercase().ends_with(e)) && index.resolve(model).is_some();
+                    let known = self.may_place(index, model);
                     if !known { return Err(format!("No model {model:?}, see find_models")); }
                     let at = place(object)?;
                     let ground = self.ground(at).ok_or_else(|| format!("No loaded ground at {:.0}, {:.0}", at.x, at.y))?;
@@ -494,24 +581,11 @@ impl World<'_, '_, '_, '_, '_> {
                         scale: within(object, "scale", 1.0, 0.05, 100.0)? }))
                 };
                 let poses = check!(objects.iter().map(read).collect::<Result<Vec<_>, _>>());
-                let ids = self.with_props(|world, props, entities| world.props.place_all(props, &poses, entities));
+                let tints = check!(objects.iter().map(objects::tint).collect::<Result<Vec<_>, _>>());
+                let ids = self.with_props(|world, props, entities| world.props.place_tinted(props, &poses, &tints, entities));
                 Ok((text(json!({"ids": ids})), Some("AI: objects")))
             }
-            "delete_objects" => {
-                let wanted = check!(args["ids"].as_array().filter(|i| !i.is_empty()).ok_or("ids is missing"));
-                let wanted = check!(wanted.iter().map(|v| id(v, "ids").map(|v| v as usize)).collect::<Result<Vec<_>, _>>());
-                let gone = self.with_props(|world, props, _| {
-                    if let Some(missing) = wanted.iter().find(|i| world.props.edit.is_removed(**i) || !props.iter().any(|p| p.index == **i)) {
-                        return Err(format!("No object {missing}, see list_objects"));
-                    }
-                    let all: std::collections::BTreeSet<usize> = wanted.iter().flat_map(|&i| crate::prop_edit::members(props, i)).collect();
-                    world.props.remove_group(&all.iter().copied().collect::<Vec<_>>());
-                    Ok(all.len())
-                });
-                let gone = check!(gone);
-                Ok((text(format!("{gone} object(s) removed, with those attached to them")), Some("AI: objects removed")))
-            }
-            "find_creatures" | "list_npcs" | "place_npc" | "move_npc" | "delete_npc" => {
+            "find_creatures" | "list_npcs" | "place_npc" | "move_npc" | "delete_npc" | "place_npcs" | "delete_npcs" => {
                 if !self.zone() { return done(Err("Open a zone first".into())); }
                 self.npcs.visible = true;
                 if !check!(self.npcs.loaded(self.streaming.active_map.as_ref().map(|m| m.name.as_str()))) {
@@ -540,6 +614,14 @@ impl World<'_, '_, '_, '_, '_> {
         }
     }
 
+    /// Open the map with this name and wait for its ground.
+    fn enter(&mut self, name: String) -> Result<(Answer, Option<&'static str>), Await> {
+        let path = match crate::file_menu::first_tile(self.client, &name) { Ok(path) => path, Err(error) => return Ok((Err(error), None)) };
+        self.state.area_standalone = false;
+        self.state.pending_load = Some(path.to_string_lossy().into_owned());
+        Err(Await::Ground { zone: Some(name), at: None })
+    }
+
     fn npc_call(&mut self, tool: &str, args: &Value) -> Answer {
         // The zone is written with the NPC; 1 is what the panel uses without one.
         let spot = |world: &Self| -> Result<(Vec3, u32), String> {
@@ -550,7 +632,7 @@ impl World<'_, '_, '_, '_, '_> {
         };
         match tool {
             "find_creatures" => {
-                let found: Vec<_> = self.npcs.kinds().iter().filter(|k| holds(&k.name, query(args))).collect();
+                let found: Vec<_> = self.npcs.kinds().iter().filter(|k| holds(&k.name, query(args)) || k.creature.to_string() == query(args).trim()).collect();
                 text(json!({"found": found.len(), "creatures": found.iter().take(60)
                     .map(|k| json!({"id": k.creature, "name": k.name, "model": k.model})).collect::<Vec<_>>()}))
             }
@@ -576,6 +658,8 @@ impl World<'_, '_, '_, '_, '_> {
                 self.npcs.move_to(id(&args["id"], "id")?, at, area, number(args, "yaw")?.map(f32::to_radians), self.commands)?;
                 text(self.npcs.saved_text())
             }
+            "place_npcs" => self.place_npcs(args),
+            "delete_npcs" => self.delete_npcs(args),
             _ => {
                 let name = self.npcs.remove(id(&args["id"], "id")?, self.commands)?;
                 text(format!("{name} deleted. {}", self.npcs.saved_text()))
@@ -621,6 +705,13 @@ impl World<'_, '_, '_, '_, '_> {
                     None => Some(text(&self.state.status)),
                 }
             }
+            Await::Work(result) => match result.lock().unwrap().try_recv() {
+                Ok(answer) => Some(answer),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The work ended without a result".into())),
+                Err(_) => late.then(|| Err("That takes longer than a call may; it goes on in the background".into())),
+            },
+            Await::Weather(weather) => self.weathered(weather, late),
+            Await::Models(models) => self.model_pictures(models, late),
             Await::Npcs(job) => {
                 let open = self.streaming.active_map.as_ref().map(|m| m.name.clone());
                 match self.npcs.loaded(open.as_deref()) {
@@ -665,6 +756,8 @@ fn needed_or(args: &Value, name: &str, default: f32) -> Result<f32, String> { Ok
 pub fn run(mut world: World, busy: bool) -> Option<&'static str> {
     use std::sync::atomic::Ordering;
     world.state.mcp.resume();
+    let arrived = std::mem::take(&mut *world.state.mcp.arrived.lock().unwrap());
+    world.state.mcp.copies.extend(arrived);
     // Not into a stroke of the user.
     if busy || world.edit.stroking() || world.paint.stroking() { return None; }
     for waiting in std::mem::take(&mut world.state.mcp.waiting) {
@@ -674,9 +767,14 @@ pub fn run(mut world: World, busy: bool) -> Option<&'static str> {
             None => world.state.mcp.waiting.push(waiting),
         }
     }
+    if let Some(label) = world.state.mcp.label.take() {
+        world.state.status = "AI client: weather_ground".into();
+        return Some(label);
+    }
     // One after the other: a call may rely on what the one before loaded.
     if !world.state.mcp.waiting.is_empty() { return None; }
-    let job = world.state.mcp.next()?;
+    let mut job = world.state.mcp.next()?;
+    as_described(&list(), &job.tool, &mut job.args);
     world.state.mcp.last = job.tool.clone();
     match world.call(&job) {
         Ok((answer, label)) => {
@@ -690,6 +788,25 @@ pub fn run(mut world: World, busy: bool) -> Option<&'static str> {
                 until: Instant::now() + Duration::from_secs(45), what });
             None
         }
+    }
+}
+
+/// A client that does not know the newest tools sends their lists and numbers as text.
+/// Read those as what the tool asks for.
+fn as_described(tools: &[Value], tool: &str, args: &mut Value) {
+    let Some(fields) = tools.iter().find(|t| t["name"] == tool).map(|t| &t["inputSchema"]["properties"]) else { return };
+    for (name, value) in args.as_object_mut().into_iter().flatten() {
+        let Some(read) = value.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) else { continue };
+        let kind = &fields[name.as_str()]["type"];
+        let asks = |name: &str| kind == name || kind.as_array().is_some_and(|k| k.iter().any(|k| k == name));
+        let fits = match &read {
+            Value::Array(_) => asks("array"),
+            Value::Object(_) => asks("object"),
+            Value::Number(_) => (asks("number") || asks("integer")) && !asks("string"),
+            Value::Bool(_) => asks("boolean"),
+            _ => false,
+        };
+        if fits { *value = read; }
     }
 }
 
@@ -762,7 +879,7 @@ mod tests {
     #[test]
     fn a_road_runs_evenly_between_its_heights() {
         let args = json!({"action": "set_height", "points": [[-40, 0, 0], [40, 0, 20]], "radius": 10, "core": 0.5});
-        let new = reshape(&flat(), &Line::read(&args).unwrap(), &args).unwrap();
+        let new = reshape(&flat(), &Spot::read(&args).unwrap(), &args).unwrap();
         assert!((new[&(0, 0)] - 10.0).abs() < 1e-3 && (new[&(10, 0)] - 15.0).abs() < 1e-3, "{:?}", new[&(10, 0)]);
         assert!(!new.contains_key(&(0, 6)), "outside of the radius");
     }
@@ -778,19 +895,44 @@ mod tests {
     #[test]
     fn hills_fade_out_and_wrong_calls_say_why() {
         let args = json!({"action": "raise", "points": [[0, 0]], "radius": 20, "amount": 8});
-        let line = Line::read(&args).unwrap();
+        let line = Spot::read(&args).unwrap();
         let new = reshape(&flat(), &line, &args).unwrap();
         assert_eq!(new[&(0, 0)], 18.0);
         assert!(new[&(8, 0)] > 10.0 && new[&(8, 0)] < new[&(4, 0)]);
-        let smooth = json!({"action": "smooth", "radius": 30});
-        let soft = reshape(&[(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|k| (k, if k == (0, 0) { 9.0 } else { 0.0 })).into(), &line, &smooth).unwrap();
+        let smooth = json!({"action": "smooth", "points": [[0, 0]], "radius": 30});
+        let soft = reshape(&[(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|k| (k, if k == (0, 0) { 9.0 } else { 0.0 })).into(), &Spot::read(&smooth).unwrap(), &smooth).unwrap();
         assert!(soft[&(0, 0)] < 5.0);
-        for wrong in [json!({"action": "raise", "radius": 20}), json!({"action": "set_height", "radius": 20}),
+        for mut wrong in [json!({"action": "raise", "radius": 20}), json!({"action": "set_height", "radius": 20}),
             json!({"action": "raise", "radius": 9000, "amount": 1}), json!({"action": "dig", "radius": 20})] {
-            assert!(reshape(&flat(), &line, &wrong).is_err(), "{wrong}");
+            wrong["points"] = json!([[0, 0]]);
+            assert!(Spot::read(&wrong).and_then(|spot| reshape(&flat(), &spot, &wrong)).is_err(), "{wrong}");
         }
         assert!(Line::read(&json!({"points": [["a", 1]]})).is_err());
         assert!(Line::read(&json!({"points": [[0, 0], [9000, 9000]]})).unwrap().range(10.0).is_err());
+    }
+
+    #[test]
+    fn a_mask_lifts_the_ground_in_its_shape() {
+        let path = std::env::temp_dir().join(format!("paraworld-height-mask-{}.png", std::process::id()));
+        image::GrayImage::from_fn(20, 20, |x, _| image::Luma([if x < 10 { 0 } else { 255 }])).save(&path).unwrap();
+        let args = json!({"action": "raise", "amount": 4, "mask": path.to_str(), "stamps": [[0, 0, 40]]});
+        let new = reshape(&flat(), &Spot::read(&args).unwrap(), &args).unwrap();
+        assert!((new[&(6, 0)] - 14.0).abs() < 1e-3 && !new.contains_key(&(-6, 0)) && !new.contains_key(&(12, 0)), "right half only");
+        assert!(Spot::read(&json!({"mask": path.to_str(), "stamps": [[0, 0, 40]], "points": [[0, 0]], "radius": 5})).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lists_and_numbers_sent_as_text_are_read() {
+        let mut args = json!({"texture": "7", "mask": "[\"a\", \"b\"]", "stamps": "[[1, 2, 30]]", "strength": "0.5", "make_room": "true", "mode": "paint"});
+        as_described(&list(), "paint_texture", &mut args);
+        assert_eq!(args, json!({"texture": 7, "mask": ["a", "b"], "stamps": [[1, 2, 30]], "strength": 0.5, "make_room": true, "mode": "paint"}));
+        let mut args = json!({"mask": "zug_lang_1", "query": "12"});
+        as_described(&list(), "paint_texture", &mut args);
+        assert_eq!(args["mask"], "zug_lang_1");
+        let mut named = json!({"query": "12"});
+        as_described(&list(), "list_textures", &mut named);
+        assert_eq!(named["query"], "12", "a name made of digits stays a name");
     }
 
     #[test]

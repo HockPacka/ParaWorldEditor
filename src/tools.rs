@@ -3,12 +3,12 @@
 
 /// Name, help and the brushes of each tool.
 pub const GROUPS: [(&str, &str, &[(usize, &str)]); 5] = [
-    ("Shape", "Build ground up or dig it", &[(0, "Brush"), (5, "Stamp"), (3, "Noise")]),
+    ("Shape", "Build ground up or dig it", &[(0, "Brush"), (20, "Landform"), (5, "Stamp"), (3, "Noise")]),
     ("Refine", "Change the character of what is there", &[(1, "Smooth"), (11, "Sharpen"), (7, "Erode"), (9, "Rain"),
         (18, "Strata")]),
     ("Level", "Bring ground to a plan", &[(2, "Flatten"), (6, "Terrace"), (14, "Slope"), (8, "Path")]),
     ("Move", "Push ground around", &[(19, "Points"), (13, "Smudge"), (12, "Pinch"), (4, "Clone")]),
-    ("Area", "Work on parts of the map", &[(17, "Chunks"), (16, "Select"), (15, "Protect"), (10, "Holes / Masks")]),
+    ("Area", "Work on parts of the map", &[(17, "Slice"), (15, "Protect"), (10, "Holes / Masks")]),
 ];
 
 pub fn group_of(mode: usize) -> usize {
@@ -45,7 +45,8 @@ mod tests {
     fn every_brush_belongs_to_one_tool() {
         let mut modes: Vec<usize> = GROUPS.iter().flat_map(|(_, _, b)| b.iter().map(|&(m, _)| m)).collect();
         modes.sort_unstable();
-        assert_eq!(modes, (0..20).collect::<Vec<_>>());
+        // 16 was a tool of its own before it became part of the slice tool.
+        assert_eq!(modes, (0..21).filter(|&m| m != 16).collect::<Vec<_>>());
     }
 
     #[test]

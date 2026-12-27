@@ -74,6 +74,13 @@ impl LayerLoader {
         }
     }
 
+    /// The same for a tile that is not being painted; `slots` are the layers of its cells.
+    pub fn reload_other(&mut self, id: AssetId<TerrainMaterial>, slots: Vec<[u32; 4]>) {
+        self.tiles.entry(id).or_insert_with(|| Tile { totals: vec![[1; 4]; slots.len()], slots, shown: Vec::new(),
+            next: None, reload: false, dirty: true, job: None });
+        self.reload(id);
+    }
+
     /// The map's own materials were edited: read them again for this tile.
     pub fn reload(&mut self, id: AssetId<TerrainMaterial>) {
         (self.table, self.failed) = (None, HashSet::new());
@@ -191,6 +198,30 @@ pub fn run(
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || { let _ = send.send(add(layers, missing, side, &index, table)); });
         tile.job = Some(Mutex::new(receive));
+    }
+}
+
+/// Changed materials of a `.ParaT` map show on all its tiles, and on those that load later.
+pub fn follow_materials(
+    mut streaming: ResMut<crate::streaming::WorldStreaming>,
+    mut loader: ResMut<LayerLoader>,
+    handles: Query<&MeshMaterial3d<TerrainMaterial>>,
+    mut seen: Local<Option<(u64, u64)>>,
+) {
+    if streaming.own_map().is_none() { *seen = None; return; }
+    let now = (streaming.generation, crate::own_materials::version());
+    let before = seen.replace(now);
+    if before == Some(now) { return; }
+    // A map that was just opened starts with them, but the list kept for painting is of the map before.
+    if before.is_none_or(|b| b.0 != now.0) {
+        (loader.table, loader.failed) = (None, HashSet::new());
+        return;
+    }
+    streaming.restart_workers();
+    for tile in streaming.loaded_tiles.values().filter(|t| t.has_splat) {
+        let Some(handle) = tile.terrain_entity.and_then(|e| handles.get(e).ok()) else { continue };
+        let slots = tile.raw_area.cells.iter().map(|c| c.as_ref().and_then(|c| c.layers()).unwrap_or_default()).collect();
+        loader.reload_other(handle.0.id(), slots);
     }
 }
 
